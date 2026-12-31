@@ -463,8 +463,20 @@ def normalize_unit(unit: str) -> str:
 def guess_aisle(name: str, explicit_aisle: str | None = None) -> str:
     if explicit_aisle and explicit_aisle in AISLE_ORDER:
         return explicit_aisle
-    low = (name or "").lower()
-    # Check specific sauces/spices before generic produce (e.g., "soy sauce", "garlic powder")
+    low = (name or "").lower().strip()
+    if not low:
+        return "Other"
+    # Check specific compound categories before generic substrings ("peanut butter", "ice cream", "eggplant", "butternut squash", "pepperoni", "popcorn")
+    if any(re.search(r"\b" + re.escape(tok) + r"\b", low) for tok in ("frozen", "ice cream", "gelato", "sorbet", "edamame")):
+        return "Frozen"
+    if any(re.search(r"\b" + re.escape(tok) + r"\b", low) for tok in ("peanut butter", "almond butter", "tahini", "nutella", "jam", "honey", "maple syrup", "mayo", "mayonnaise", "mustard", "ketchup")):
+        return "Spices & Sauces"
+    if any(re.search(r"\b" + re.escape(tok) + r"\b", low) for tok in ("eggplant", "aubergine", "butternut", "squash", "sweet potato")):
+        return "Produce"
+    if any(re.search(r"\b" + re.escape(tok) + r"\b", low) for tok in ("pepperoni", "salami", "prosciutto", "chorizo")):
+        return "Meat & Protein"
+    if any(re.search(r"\b" + re.escape(tok) + r"\b", low) for tok in ("popcorn", "chips", "crackers", "pretzels", "nuts", "almonds", "chocolate")):
+        return "Drinks & Snacks"
     if any(
         tok in low
         for tok in (
@@ -478,18 +490,16 @@ def guess_aisle(name: str, explicit_aisle: str | None = None) -> str:
             "dried ",
             "ground cumin",
             "black pepper",
+            "stock",
+            "broth",
         )
     ):
         return "Spices & Sauces"
     if any(tok in low for tok in ("canned", "tinned", "tin ")):
         return "Pantry & Dry Goods"
-    if "frozen" in low:
-        return "Frozen"
-    if "stock" in low or "broth" in low:
-        return "Spices & Sauces"
     for aisle, keywords in AISLE_KEYWORDS:
         for kw in keywords:
-            if kw in low:
+            if re.search(r"\b" + re.escape(kw) + r"\b", low):
                 return aisle
     return "Other"
 
@@ -735,7 +745,7 @@ def build_grocery_list(
             "is_manual": True,
             "manual_id": mid,
             "in_pantry": False,
-            "checked": bool(m.get("checked")) or (key in checked_keys),
+            "checked": key in checked_keys,
             "optional": False,
         }
 
@@ -834,7 +844,8 @@ def auto_fill_week(
             return (eff_penalty + prot_penalty, int(r.get("cook_min") or 0) + int(r.get("prep_min") or 0), r["id"])
 
         ranked = sorted(candidates, key=score)
-        pick = ranked[offset % min(3, len(ranked))]
+        week_seed = start.isocalendar().week
+        pick = ranked[(offset + week_seed) % min(3, len(ranked))]
         used_ids.add(pick["id"])
         plan.append(
             {

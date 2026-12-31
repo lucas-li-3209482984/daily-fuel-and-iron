@@ -962,6 +962,83 @@ class TestLogicAndDB(unittest.TestCase):
                 srv.server_close()
                 t.join(timeout=2)
 
+    def test_v5_critic_audit_regressions(self):
+        # 1. Fixed guess_aisle() substring collisions
+        self.assertEqual(guess_aisle("eggplant"), "Produce")
+        self.assertEqual(guess_aisle("butternut squash"), "Produce")
+        self.assertEqual(guess_aisle("peanut butter"), "Spices & Sauces")
+        self.assertEqual(guess_aisle("ice cream"), "Frozen")
+        self.assertEqual(guess_aisle("pepperoni"), "Meat & Protein")
+        self.assertEqual(guess_aisle("popcorn"), "Drinks & Snacks")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "v5_regress.db"
+            init_db(db, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # 2. Dead do_GET clones removed -> clean 404 (never 500 NameError)
+                c1, _ = _http_json(f"{base}/api/plan/1/mark-cooked")
+                c2, _ = _http_json(f"{base}/api/exercises/1/media")
+                self.assertEqual(c1, 404)
+                self.assertEqual(c2, 404)
+
+                # 3. Missing static asset returns real 404
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/img/does-not-exist-xyz.png")
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+
+                # 4. Manual grocery check is week-scoped & restock-checked adds manual items to pantry
+                _, added = _http_json(f"{base}/api/grocery/manual", method="POST", payload={"name": "Smoked Paprika"})
+                mid = added["item"]["id"]
+                _http_json(
+                    f"{base}/api/grocery/check",
+                    method="POST",
+                    payload={"key": f"manual:{mid}", "checked": True, "week_start": "2026-12-28"},
+                )
+                _, g_next = _http_json(f"{base}/api/grocery?week_start=2027-01-04")
+                flat_next = [it for b in g_next["aisles"] for it in b["items"]]
+                paprika_next = next(x for x in flat_next if x["key"] == f"manual:{mid}")
+                self.assertFalse(paprika_next["checked"])
+
+                _, restocked = _http_json(
+                    f"{base}/api/grocery/restock-checked",
+                    method="POST",
+                    payload={"week_start": "2026-12-28"},
+                )
+                self.assertGreaterEqual(restocked["restocked"], 1)
+                _, pantry = _http_json(f"{base}/api/pantry")
+                by_norm = {p["norm_name"]: p for p in pantry["items"]}
+                self.assertIn("smoked paprika", by_norm)
+                self.assertEqual(by_norm["smoked paprika"]["name"], "Smoked Paprika")
+
+                # 5. User-edited exercise sets is_customized=1 and survives init_db() restart
+                _, exs = _http_json(f"{base}/api/exercises")
+                ex0 = exs["exercises"][0]
+                code, up = _http_json(
+                    f"{base}/api/exercises/{ex0['id']}",
+                    method="PUT",
+                    payload={"tempo": "4-2-1-0", "movement_pattern": "custom_test_pattern"},
+                )
+                self.assertEqual(code, 200)
+                init_db(db, seed_demo=True)  # simulate restart
+                _, exs_after = _http_json(f"{base}/api/exercises")
+                ex0_after = next(e for e in exs_after["exercises"] if e["id"] == ex0["id"])
+                self.assertEqual(ex0_after["tempo"], "4-2-1-0")
+                self.assertEqual(ex0_after["movement_pattern"], "custom_test_pattern")
+
+                # 6. Export includes grocery_checks
+                _, exp = _http_json(f"{base}/api/export")
+                self.assertIn("grocery_checks", exp)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

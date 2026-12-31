@@ -248,22 +248,42 @@
     return d.toISOString().slice(0, 10);
   }
 
-  function playBeep() {
+  function playBeep(pulses = 3) {
     try {
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return;
       if (!sharedAudioCtx) sharedAudioCtx = new AC();
       if (sharedAudioCtx.state === "suspended") sharedAudioCtx.resume();
-      const osc = sharedAudioCtx.createOscillator();
-      const gain = sharedAudioCtx.createGain();
-      osc.connect(gain);
-      gain.connect(sharedAudioCtx.destination);
-      osc.frequency.value = 660;
-      gain.gain.value = 0.08;
-      osc.start();
-      osc.stop(sharedAudioCtx.currentTime + 0.18);
+      const base = sharedAudioCtx.currentTime;
+      for (let i = 0; i < pulses; i++) {
+        const osc = sharedAudioCtx.createOscillator();
+        const gain = sharedAudioCtx.createGain();
+        osc.connect(gain);
+        gain.connect(sharedAudioCtx.destination);
+        osc.frequency.value = i === pulses - 1 ? 880 : 660;
+        gain.gain.value = 0.09;
+        const start = base + i * 0.22;
+        osc.start(start);
+        osc.stop(start + 0.14);
+      }
     } catch (_) {}
   }
+
+  let _wakeLock = null;
+  async function requestWakeLock() {
+    try {
+      if ("wakeLock" in navigator && !_wakeLock) {
+        _wakeLock = await navigator.wakeLock.request("screen");
+        _wakeLock.addEventListener("release", () => { _wakeLock = null; });
+      }
+    } catch (_) {}
+  }
+  function releaseWakeLock() {
+    try {
+      if (_wakeLock) { _wakeLock.release().catch(() => {}); _wakeLock = null; }
+    } catch (_) {}
+  }
+  const _BASE_TITLE = document.title;
 
   function calculateWarmupSetsClient(workingWeightKg, loadMode = "barbell_20kg") {
     const working = Number(workingWeightKg || 0);
@@ -344,6 +364,7 @@
     window.Diagrams.stopDemoAnimators();
     clearInterval(state.cookTimerId);
     clearInterval(state.postureTimerId);
+    releaseWakeLock();
     document.getElementById("appModal").classList.add("hidden");
   }
 
@@ -994,8 +1015,14 @@
       btn.onclick = () => { state.effortFilter = btn.dataset.eff; renderRecipes(); };
     });
     document.getElementById("recipeSearch").oninput = (e) => {
+      const pos = e.target.selectionStart;
       state.recipeSearch = e.target.value;
       renderRecipes();
+      const inp = document.getElementById("recipeSearch");
+      if (inp) {
+        inp.focus();
+        if (typeof pos === "number") inp.setSelectionRange(pos, pos);
+      }
     };
     container.querySelectorAll("[data-open]").forEach((btn) => {
       btn.onclick = runSafe(() => openRecipeDetail(Number(btn.dataset.open)));
@@ -1131,8 +1158,9 @@
     }
 
     const stepHtml = (rec.steps || []).map((step, idx) => {
-      const m = step.match(/(\d+)(?:\s*[–-]\s*(\d+))?\s*min/i);
-      const mins = m ? Number(m[2] || m[1]) : 0;
+      const mMin = step.match(/(\d+(?:\.\d+)?)(?:\s*[–-]\s*(\d+(?:\.\d+)?))?\s*(?:min|minute)/i);
+      const mHr = step.match(/(\d+(?:\.\d+)?)\s*(?:hr|hour)/i);
+      const mins = mMin ? Math.ceil(Number(mMin[2] || mMin[1])) : (mHr ? Math.ceil(Number(mHr[1]) * 60) : 0);
       return `
         <div class="cook-step" id="cookStep-${idx}">
           <input type="checkbox" data-cstep="${idx}" ${checkedSteps.has(idx) ? "checked" : ""} />
@@ -1143,6 +1171,7 @@
         </div>
       `;
     }).join("");
+    requestWakeLock();
 
     const body = `
       <div class="cook-timer-bar hidden" id="cookTimerBar">
@@ -1556,13 +1585,15 @@
               <h3>${esc(bucket.aisle)}</h3>
               ${bucket.items.map((item) => `
                 <div class="grocery-item ${item.checked ? "checked" : ""}">
-                  <input type="checkbox" data-key="${esc(item.key)}" ${item.checked ? "checked" : ""} />
-                  <div style="min-width:0;">
-                    <div class="g-name">${esc(item.name)}${item.optional ? ' <span class="subtitle">(opt)</span>' : ""}</div>
-                    <div class="g-meta">${esc(item.sources.join(" · "))}</div>
-                  </div>
-                  <div class="g-amount">${esc(item.amount)}</div>
-                  ${item.is_manual ? `<button class="icon-btn sm" data-del-manual="${item.manual_id}">✕</button>` : ""}
+                  <label class="row" style="flex:1;min-width:0;cursor:pointer;gap:10px;">
+                    <input type="checkbox" data-key="${esc(item.key)}" ${item.checked ? "checked" : ""} />
+                    <div style="min-width:0;flex:1;">
+                      <div class="g-name">${esc(item.name)}${item.optional ? ' <span class="subtitle">(opt)</span>' : ""}</div>
+                      <div class="g-meta">${esc(item.sources.join(" · "))}</div>
+                    </div>
+                    <div class="g-amount">${esc(item.amount)}</div>
+                  </label>
+                  ${item.is_manual ? `<button class="icon-btn sm" type="button" aria-label="Remove ${esc(item.name)}" data-del-manual="${item.manual_id}">✕</button>` : ""}
                 </div>
               `).join("")}
             </div>
@@ -1590,40 +1621,13 @@
     if (editBtn) editBtn.onclick = () => switchView("settings");
 
     const copyGroBtn = document.getElementById("copyGroceryTextBtn");
-    if (copyGroBtn) {
-      copyGroBtn.onclick = async () => {
-        const lines = [];
-        for (const bucket of g.aisles || []) {
-          const openItems = (bucket.items || []).filter((it) => !it.checked);
-          if (!openItems.length) continue;
-          lines.push(`## ${bucket.aisle}`);
-          for (const it of openItems) {
-            lines.push(`- [ ] ${it.name}${it.amount ? ` — ${it.amount}` : ""}`);
-          }
-          lines.push("");
-        }
-        if (!lines.length) {
-          toast("No unchecked grocery items to copy!");
-          return;
-        }
-        const txt = lines.join("\n").trim();
-        try {
-          await navigator.clipboard.writeText(txt);
-          toast("Grocery list copied for your phone / notes!");
-        } catch {
-          const ta = document.createElement("textarea");
-          ta.value = txt;
-          document.body.appendChild(ta);
-          ta.select();
-          document.execCommand("copy");
-          ta.remove();
-          toast("Grocery list copied!");
-        }
-      };
-    }
+    if (copyGroBtn) copyGroBtn.onclick = copyGroceryText;
 
     container.querySelectorAll('input[type="checkbox"][data-key]').forEach((cb) => {
       cb.onchange = runSafe(async () => {
+        const scrollY = window.scrollY;
+        const row = cb.closest(".grocery-item");
+        if (row) row.classList.toggle("checked", cb.checked);
         await api("/api/grocery/check", {
           method: "POST",
           body: JSON.stringify({
@@ -1633,6 +1637,7 @@
           }),
         });
         await renderActiveView();
+        window.scrollTo(0, scrollY);
       });
     });
     container.querySelectorAll("[data-del-manual]").forEach((btn) => {
@@ -1649,13 +1654,26 @@
     for (const bucket of state.grocery.aisles) {
       const unchecked = bucket.items.filter((i) => !i.checked);
       if (!unchecked.length) continue;
-      lines.push(`\n${bucket.aisle.toUpperCase()}`);
-      unchecked.forEach((i) => lines.push(`[ ] ${i.name}${i.amount ? ` — ${i.amount}` : ""}`));
+      lines.push(`## ${bucket.aisle}`);
+      unchecked.forEach((i) => lines.push(`- [ ] ${i.name}${i.amount ? ` — ${i.amount}` : ""}`));
+      lines.push("");
     }
-    navigator.clipboard.writeText(lines.join("\n").trim()).then(
-      () => toast("Copied grocery list to clipboard"),
-      () => toast("Could not access clipboard")
-    );
+    const txt = lines.join("\n").trim();
+    if (!txt) return toast("No unchecked grocery items to copy!");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(txt).then(
+        () => toast("Grocery list copied for your phone / notes!"),
+        () => toast("Could not access clipboard")
+      );
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+    toast("Grocery list copied!");
   }
 
   /* ================= GYM, POSTURE & EXERCISE ATLAS ================= */
@@ -2202,7 +2220,7 @@
       }
 
       document.getElementById("exDelete").onclick = runSafe(async () => {
-        if (!confirm(`Delete "${ex.name}" from your exercise library?`)) return;
+        if (!confirm(`Delete "${ex.name}" from your exercise library?\n\nWarning: this also removes any logged sets for "${ex.name}" in workout history and drops it from saved templates.`)) return;
         await api(`/api/exercises/${ex.id}`, { method: "DELETE" });
         await ensureExercisesLoaded(true);
         closeModal();
@@ -2475,6 +2493,7 @@
   function renderLiveWorkoutBody() {
     const lw = state.liveWorkout;
     const body = document.getElementById("lwBody");
+    const prevScroll = body.scrollTop;
     body.innerHTML = lw.exercises.map((ex, ei) => {
       const isTimed = ex.metric_type === "timed_sec" || ex.metric_type === "per_side_sec";
       const hideWeight = isTimed && ex.is_bodyweight && ex.load_mode === "bodyweight";
@@ -2524,6 +2543,7 @@
           </div>
 
           ${ex.suggestion?.summary ? `<div class="lw-suggestion">${esc(ex.suggestion.summary)}</div>` : ""}
+          ${ex.notes ? `<div class="subtitle" style="margin:4px 0 8px;">Note: ${esc(ex.notes)}</div>` : ""}
 
           ${plateData ? `
             <div class="plate-box">
@@ -2566,11 +2586,12 @@
       `;
     }).join("");
 
+    body.scrollTop = prevScroll;
     body.querySelectorAll("[data-lw-guide]").forEach((btn) => {
       btn.onclick = runSafe(() => openExerciseGuide(Number(btn.dataset.lwGuide)));
     });
     body.querySelectorAll("[data-f]").forEach((inp) => {
-      inp.onchange = () => {
+      inp.oninput = () => {
         const ei = Number(inp.dataset.ei);
         const si = Number(inp.dataset.si);
         const f = inp.dataset.f;
@@ -2733,10 +2754,13 @@
       const m = String(Math.floor(rem / 60)).padStart(2, "0");
       const s = String(rem % 60).padStart(2, "0");
       disp.textContent = `${m}:${s}`;
+      document.title = rem > 0 ? `${m}:${s} · Rest — Fuel & Iron` : _BASE_TITLE;
       if (rem <= 0) {
         clearInterval(state.restTimerId);
         box.classList.add("hidden");
-        playBeep();
+        document.title = _BASE_TITLE;
+        playBeep(3);
+        try { navigator.vibrate?.([120, 60, 120]); } catch (_) {}
         toast("Rest done — next set!");
       }
     };
@@ -2752,6 +2776,7 @@
   function stopRestTimer() {
     clearInterval(state.restTimerId);
     state.restEndTime = 0;
+    document.title = _BASE_TITLE;
     document.getElementById("restTimer").classList.add("hidden");
   }
 
@@ -3114,6 +3139,7 @@
     });
     document.getElementById("hidePantryToggle").onchange = runSafe(async (e) => {
       await api("/api/settings", { method: "PUT", body: JSON.stringify({ hide_pantry_in_grocery: e.target.checked }) });
+      state.settings.hide_pantry_in_grocery = e.target.checked;
       toast("Preference saved");
     });
     document.getElementById("showMacrosToggle").onchange = runSafe(async (e) => {

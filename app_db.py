@@ -53,6 +53,7 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
         ("is_unilateral", "INTEGER NOT NULL DEFAULT 0"),
         ("rom_landmarks_json", "TEXT NOT NULL DEFAULT '{}'"),
         ("custom_media", "TEXT NOT NULL DEFAULT ''"),
+        ("is_customized", "INTEGER NOT NULL DEFAULT 0"),
     ]
     for col, spec in ex_additions:
         if col not in ex_cols:
@@ -1664,10 +1665,12 @@ def _upgrade_existing_exercises(conn: sqlite3.Connection) -> None:
                 ),
             )
         elif (
-            not row["demo_slug"]
-            or row["image_slug"]
-            or row["wger_primary_json"] in (None, "", "[]")
-            or row["movement_pattern"] != ex["movement_pattern"]
+            not (dict(row).get("is_customized"))
+            and (
+                not row["demo_slug"]
+                or row["image_slug"]
+                or row["wger_primary_json"] in (None, "", "[]")
+            )
         ):
             conn.execute(
                 """

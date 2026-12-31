@@ -627,6 +627,10 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                 rel = "index.html"
             target = (STATIC_DIR / rel).resolve()
             if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+                # Return real 404 for missing static assets with extensions so images/SW never cache HTML as 200
+                if Path(rel).suffix:
+                    self._send_json({"error": "Asset not found"}, 404)
+                    return
                 target = (STATIC_DIR / "index.html").resolve()
                 if not target.is_file():
                     self._send_json({"error": "Not found"}, 404)
@@ -697,120 +701,6 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                     if path == "/api/pantry":
                         rows = [dict(r) for r in conn.execute("SELECT * FROM pantry_items ORDER BY aisle, name").fetchall()]
                         self._send_json({"items": rows})
-                        return
-
-                    if path.startswith("/api/plan/") and path.endswith("/mark-cooked"):
-                        m = re.fullmatch(r"/api/plan/(\d+)/mark-cooked", path)
-                        if not m:
-                            self._send_json({"error": "Invalid plan ID"}, 400)
-                            return
-                        pid = int(m.group(1))
-                        existing = conn.execute("SELECT * FROM meal_plan WHERE id = ?", (pid,)).fetchone()
-                        if not existing:
-                            self._send_json({"error": "Plan entry not found"}, 404)
-                            return
-                        cooked = bool(body.get("cooked", True))
-                        used_out = body.get("used_out_of_stock") or []
-                        if not isinstance(used_out, list):
-                            raise ValueError("used_out_of_stock must be a list of ingredient names")
-                        conn.execute("UPDATE meal_plan SET cooked = ? WHERE id = ?", (1 if cooked else 0, pid))
-                        marked_out: list[str] = []
-                        if cooked:
-                            for raw_name in used_out:
-                                name = str(raw_name).strip()
-                                if not name:
-                                    continue
-                                norm = normalize_name(name)
-                                if not norm:
-                                    continue
-                                aisle = guess_aisle(name)
-                                conn.execute(
-                                    """
-                                    INSERT INTO pantry_items (name, norm_name, aisle, in_stock, is_staple, updated_at)
-                                    VALUES (?, ?, ?, 0, 0, datetime('now'))
-                                    ON CONFLICT(norm_name) DO UPDATE SET
-                                        in_stock = 0,
-                                        updated_at = datetime('now')
-                                    """,
-                                    (name, norm, aisle),
-                                )
-                                marked_out.append(name)
-                        self._send_json(
-                            {
-                                "ok": True,
-                                "id": pid,
-                                "cooked": cooked,
-                                "marked_out_of_stock": marked_out,
-                            }
-                        )
-                        return
-
-                    if path.startswith("/api/exercises/") and path.endswith("/media"):
-                        m = re.fullmatch(r"/api/exercises/(\d+)/media", path)
-                        if not m:
-                            self._send_json({"error": "Invalid exercise ID"}, 400)
-                            return
-                        eid = int(m.group(1))
-                        ex_row = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
-                        if not ex_row:
-                            self._send_json({"error": "Exercise not found"}, 404)
-                            return
-                        filename = str(body.get("filename") or "").strip()
-                        data_url = str(body.get("data_url") or "").strip()
-                        ext = Path(filename).suffix.lower()
-                        if ext not in ALLOWED_MEDIA_EXTS:
-                            self._send_json(
-                                {"error": f"Unsupported image extension '{ext or '(none)'}'. Allowed: .jpg, .jpeg, .png, .webp, .gif"},
-                                400,
-                            )
-                            return
-                        if not data_url.startswith("data:") or ";base64," not in data_url:
-                            self._send_json({"error": "Invalid data_url: expected base64 data URI"}, 400)
-                            return
-                        header, b64_part = data_url.split(";base64,", 1)
-                        mime = header[5:].split(";", 1)[0].strip().lower()
-                        if mime not in ALLOWED_MEDIA_MIMES:
-                            self._send_json({"error": f"Unsupported MIME type '{mime}'"}, 400)
-                            return
-                        b64_compact = "".join(b64_part.split())
-                        # Quick upper-bound check before allocating full decoded buffer
-                        if len(b64_compact) > ((MAX_MEDIA_BYTES * 4) // 3) + 16:
-                            self._send_json({"error": "Image exceeds maximum allowed size of 5 MB"}, 400)
-                            return
-                        try:
-                            raw_bytes = base64.b64decode(b64_compact, validate=True)
-                        except (binascii.Error, ValueError):
-                            self._send_json({"error": "Invalid base64 image payload"}, 400)
-                            return
-                        if not raw_bytes:
-                            self._send_json({"error": "Uploaded image is empty"}, 400)
-                            return
-                        if len(raw_bytes) > MAX_MEDIA_BYTES:
-                            self._send_json({"error": "Image exceeds maximum allowed size of 5 MB"}, 400)
-                            return
-                        detected = _detect_image_magic(raw_bytes)
-                        expected_kind = "jpg" if ext in (".jpg", ".jpeg") else ext.lstrip(".")
-                        if not detected or detected != expected_kind or ALLOWED_MEDIA_MIMES[mime] != detected:
-                            self._send_json(
-                                {"error": "File contents do not match a valid image matching the file extension"},
-                                400,
-                            )
-                            return
-                        CUSTOM_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-                        saved_ext = ".jpg" if ext == ".jpeg" else ext
-                        saved_name = f"ex-{eid}-{secrets.token_hex(4)}{saved_ext}"
-                        target = (CUSTOM_MEDIA_DIR / saved_name).resolve()
-                        target.write_bytes(raw_bytes)
-                        prev_media = dict(ex_row).get("custom_media") or ""
-                        if prev_media:
-                            _remove_custom_media_file(prev_media)
-                        rel_path = f"img/custom/{saved_name}"
-                        conn.execute("UPDATE exercises SET custom_media = ? WHERE id = ?", (rel_path, eid))
-                        updated = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
-                        self._send_json(
-                            {"ok": True, "custom_media": rel_path, "exercise": serialize_exercise(updated)},
-                            201,
-                        )
                         return
 
                     if path == "/api/plan":
@@ -1069,6 +959,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                             "pantry_items": [dict(r) for r in conn.execute("SELECT * FROM pantry_items").fetchall()],
                             "meal_plan": [dict(r) for r in conn.execute("SELECT * FROM meal_plan").fetchall()],
                             "grocery_manual": [dict(r) for r in conn.execute("SELECT * FROM grocery_manual").fetchall()],
+                            "grocery_checks": [dict(r) for r in conn.execute("SELECT * FROM grocery_checks").fetchall()],
                             "exercises": [serialize_exercise(r) for r in conn.execute("SELECT * FROM exercises").fetchall()],
                             "workout_templates": [dict(r) for r in conn.execute("SELECT * FROM workout_templates").fetchall()],
                             "workout_sessions": [dict(r) for r in conn.execute("SELECT * FROM workout_sessions").fetchall()],
@@ -1403,13 +1294,24 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
 
                     if path == "/api/grocery/clear-checked":
                         ws_str = str(body.get("week_start") or "").strip()
-                        conn.execute("DELETE FROM grocery_manual WHERE checked = 1")
                         if ws_str:
+                            checked_keys = _get_checked_keys_for_week(conn, ws_str)
+                            manual_ids: list[int] = []
+                            for ck in checked_keys:
+                                if ck.startswith("manual:"):
+                                    try:
+                                        manual_ids.append(int(ck.split(":", 1)[1]))
+                                    except ValueError:
+                                        pass
+                            if manual_ids:
+                                ph = ",".join("?" for _ in manual_ids)
+                                conn.execute(f"DELETE FROM grocery_manual WHERE id IN ({ph})", manual_ids)
                             conn.execute(
                                 "DELETE FROM grocery_checks WHERE week_start = ? OR item_key LIKE ?",
                                 (ws_str, f"{ws_str}|%"),
                             )
                         else:
+                            conn.execute("DELETE FROM grocery_manual WHERE checked = 1")
                             conn.execute("DELETE FROM grocery_checks")
                         self._send_json({"ok": True})
                         return
@@ -1417,25 +1319,45 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                     if path == "/api/grocery/restock-checked":
                         ws_str = str(body.get("week_start") or current_week_start().isoformat()).strip()
                         checked_keys = _get_checked_keys_for_week(conn, ws_str)
+                        manual_rows = {
+                            int(r["id"]): str(r["name"]).strip()
+                            for r in conn.execute("SELECT id, name FROM grocery_manual").fetchall()
+                        }
                         restocked = 0
+                        manual_ids_to_delete: list[int] = []
                         for ck in checked_keys:
+                            display = ""
+                            norm = ""
                             if ck.startswith("auto:"):
                                 norm = ck.split(":", 1)[1].strip()
-                                if not norm:
-                                    continue
-                                display = norm.capitalize()
-                                aisle = guess_aisle(display)
-                                conn.execute(
-                                    """
-                                    INSERT INTO pantry_items (name, norm_name, aisle, in_stock, is_staple, updated_at)
-                                    VALUES (?, ?, ?, 1, 0, datetime('now'))
-                                    ON CONFLICT(norm_name) DO UPDATE SET
-                                        in_stock = 1,
-                                        updated_at = datetime('now')
-                                    """,
-                                    (display, norm, aisle),
-                                )
-                                restocked += 1
+                                display = " ".join(w.capitalize() for w in norm.split()) if norm else ""
+                            elif ck.startswith("manual:"):
+                                try:
+                                    mid = int(ck.split(":", 1)[1])
+                                except ValueError:
+                                    mid = -1
+                                raw_name = manual_rows.get(mid, "")
+                                if raw_name:
+                                    display = raw_name
+                                    norm = normalize_name(raw_name)
+                                    manual_ids_to_delete.append(mid)
+                            if not norm or not display:
+                                continue
+                            aisle = guess_aisle(display)
+                            conn.execute(
+                                """
+                                INSERT INTO pantry_items (name, norm_name, aisle, in_stock, is_staple, updated_at)
+                                VALUES (?, ?, ?, 1, 0, datetime('now'))
+                                ON CONFLICT(norm_name) DO UPDATE SET
+                                    in_stock = 1,
+                                    updated_at = datetime('now')
+                                """,
+                                (display, norm, aisle),
+                            )
+                            restocked += 1
+                        if manual_ids_to_delete:
+                            placeholders = ",".join("?" for _ in manual_ids_to_delete)
+                            conn.execute(f"DELETE FROM grocery_manual WHERE id IN ({placeholders})", manual_ids_to_delete)
                         conn.execute("DELETE FROM grocery_manual WHERE checked = 1")
                         conn.execute(
                             "DELETE FROM grocery_checks WHERE week_start = ? OR item_key LIKE ?",
@@ -1748,7 +1670,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                                 posture_cues_json = ?, execution_steps_json = ?, common_mistakes_json = ?,
                                 easy_swap = ?, image_slug = ?, demo_slug = ?, wger_primary_json = ?,
                                 wger_secondary_json = ?, stabilizers_json = ?, tempo = ?, target_rir = ?,
-                                metric_type = ?, load_mode = ?, is_unilateral = ?, rom_landmarks_json = ?
+                                metric_type = ?, load_mode = ?, is_unilateral = ?, rom_landmarks_json = ?,
+                                is_customized = 1
                             WHERE id = ?
                             """,
                             (
