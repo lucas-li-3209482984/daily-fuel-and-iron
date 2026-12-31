@@ -537,7 +537,12 @@ html[data-theme="dark"] .chip-btn.active {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  max-width: 100%;
+}
+.import-mode-select {
+  width: auto !important;
+  flex: 0 0 auto;
 }
 .import-mode-select {
   width: auto;
@@ -821,6 +826,21 @@ html[data-theme="dark"] .resume-banner {
 }
 .set-row-top, .set-row-metrics {
   display: contents;
+}
+/* Place display:contents children into their exact matching desktop grid columns */
+@media (min-width: 641px) {
+  .set-row .set-row-top > span { grid-column: 1; grid-row: 1; }
+  .set-row .set-row-top > select { grid-column: 2; grid-row: 1; }
+  .set-row .set-row-metrics > .weight-stepper { grid-column: 3; grid-row: 1; }
+  .set-row .set-row-metrics > input[data-f="reps"] { grid-column: 4; grid-row: 1; }
+  .set-row .set-row-metrics > input[data-f="rpe"] { grid-column: 5; grid-row: 1; }
+  .set-row .set-row-top > .set-done-btn { grid-column: 6; grid-row: 1; }
+  .set-row .set-row-top > .set-del-btn { grid-column: 7; grid-row: 1; }
+
+  .set-row.timed-only .set-row-metrics > input[data-f="reps"] { grid-column: 3; grid-row: 1; }
+  .set-row.timed-only .set-row-metrics > input[data-f="rpe"] { grid-column: 4; grid-row: 1; }
+  .set-row.timed-only .set-row-top > .set-done-btn { grid-column: 5; grid-row: 1; }
+  .set-row.timed-only .set-row-top > .set-del-btn { grid-column: 6; grid-row: 1; }
 }
 .set-row.timed-only {
   grid-template-columns: 26px 72px 1fr 54px 34px 26px;
