@@ -23,6 +23,27 @@
   };
 
   let sharedAudioCtx = null;
+  let _modalPrevFocus = null;
+  let _modalOnCloseReturn = null;
+  let _workoutPrevFocus = null;
+
+  function localTodayISO() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+  }
+
+  function bindActivateKey(el, fn) {
+    if (!el) return;
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        fn(e);
+      }
+    });
+  }
 
   const state = {
     view: "today",
@@ -385,7 +406,13 @@
     return parts.join(" · ");
   }
 
-  function openModal(title, bodyHtml, footerHtml = "", wide = false) {
+  function openModal(title, bodyHtml, footerHtml = "", wide = false, opts = {}) {
+    const modalEl = document.getElementById("appModal");
+    const wasHidden = modalEl.classList.contains("hidden");
+    if (wasHidden && document.activeElement instanceof HTMLElement) {
+      _modalPrevFocus = document.activeElement;
+    }
+    _modalOnCloseReturn = typeof opts.onCloseReturn === "function" ? opts.onCloseReturn : null;
     window.Diagrams.stopDemoAnimators();
     stopCookTimer();
     clearInterval(state.postureTimerId);
@@ -395,21 +422,31 @@
     bodyEl.scrollTop = 0;
     document.getElementById("appModalFooter").innerHTML = footerHtml;
     document.getElementById("appModalBox").classList.toggle("modal-wide", wide);
-    document.getElementById("appModal").classList.remove("hidden");
+    modalEl.classList.remove("hidden");
     window.Diagrams.wireDemoAnimators(bodyEl);
   }
 
-  function closeModal(force = false) {
+  function closeModal(force = false, opts = {}) {
     if (!force && isCookTimerRunning()) {
       if (!confirm("A kitchen timer is still running. Close Cook Mode and stop the timer?")) {
         return false;
       }
     }
+    const onReturn = !opts.skipReturn ? _modalOnCloseReturn : null;
+    _modalOnCloseReturn = null;
     window.Diagrams.stopDemoAnimators();
     stopCookTimer();
     clearInterval(state.postureTimerId);
     releaseWakeLock();
+    if (onReturn) {
+      onReturn();
+      return true;
+    }
     document.getElementById("appModal").classList.add("hidden");
+    if (_modalPrevFocus && document.body.contains(_modalPrevFocus)) {
+      try { _modalPrevFocus.focus(); } catch (_) {}
+    }
+    _modalPrevFocus = null;
     return true;
   }
 
@@ -527,8 +564,8 @@
     await renderActiveView();
   }
 
-  async function refreshCore() {
-    const qs = state.weekStart ? `?week_start=${encodeURIComponent(state.weekStart)}` : "";
+  async function refreshCore(opts = {}) {
+    const qs = (!opts.forceCurrentWeek && state.weekStart) ? `?week_start=${encodeURIComponent(state.weekStart)}` : "";
     const [dash, aislesRes] = await Promise.all([
       api(`/api/dashboard${qs}`),
       state.aisles.length ? Promise.resolve({ aisles: state.aisles }) : api("/api/aisles"),
@@ -549,7 +586,7 @@
       actionsEl.innerHTML = "";
 
       if (state.view === "today") {
-        await refreshCore();
+        await refreshCore({ forceCurrentWeek: true });
         titleEl.textContent = "Today";
         subEl.textContent = `${state.dashboard.today} · Week of ${state.dashboard.week_start}`;
         actionsEl.innerHTML = `
@@ -648,7 +685,7 @@
         const [tplRes, exRes] = await Promise.all([api("/api/workouts/templates"), api("/api/exercises")]);
         state.templates = tplRes.templates;
         state.exercises = exRes.exercises;
-        titleEl.textContent = "Gym, Posture & Exercise Atlas";
+        titleEl.textContent = "Gym, Posture & Form Atlas";
         subEl.textContent = "Real 2-frame form demos, Wger medical anatomy maps, tempo specs & RPE-aware kg targets.";
         actionsEl.innerHTML = `
           <button class="ghost-btn" id="newExBtn">+ Exercise</button>
@@ -700,18 +737,18 @@
             <button class="chip-btn" id="dismissGuideBtn">Hide guide</button>
           </div>
           <div class="guide-steps">
-            <div class="guide-step">
+            <button type="button" class="guide-step" data-onboard-go="planner">
               <div><span class="guide-step-num">1</span><strong>Pick Dinners</strong></div>
               <div class="subtitle">Go to <em>Week Plan</em> and hit <strong>Auto-Fill Week</strong>, or type what's in your fridge.</div>
-            </div>
-            <div class="guide-step">
+            </button>
+            <button type="button" class="guide-step" data-onboard-go="grocery">
               <div><span class="guide-step-num">2</span><strong>Shop Easily</strong></div>
               <div class="subtitle">Open <em>Grocery List</em> — ingredients auto-merge by aisle and hide pantry staples.</div>
-            </div>
-            <div class="guide-step">
+            </button>
+            <button type="button" class="guide-step" data-onboard-go="atlas">
               <div><span class="guide-step-num">3</span><strong>Train Safely</strong></div>
-              <div class="subtitle">Click <strong>Start Workout</strong>. Every lift has real form photos, Wger muscle maps &amp; kg targets.</div>
-            </div>
+              <div class="subtitle">Open <em>Form Atlas</em> or start a workout for form photos, Wger muscle maps &amp; kg targets.</div>
+            </button>
           </div>
         </div>
       ` : ""}
@@ -763,7 +800,7 @@
             <p class="subtitle">~${nextTpl.est_minutes} min · ${nextTpl.exercises.length} exercises</p>
             <div class="btn-row mt-12">
               <button class="primary-btn iron" id="todayStartNext">Start Session</button>
-              <button class="ghost-btn" id="todayOpenAtlas">Form Guides</button>
+              <button class="ghost-btn" id="todayOpenAtlas">Form Atlas</button>
             </div>
           ` : `<p class="subtitle mt-12">Create a workout routine to get started.</p>`}
         </div>
@@ -802,7 +839,7 @@
         </div>
         <div class="week-strip">
           ${d.days.map((day) => `
-            <div class="day-tile ${day.is_today ? "today" : ""}" data-date="${day.date}">
+            <div class="day-tile ${day.is_today ? "today" : ""}" role="button" tabindex="0" aria-label="${esc(day.label)} ${day.day_num}: ${day.dinner ? esc(day.dinner.title) : "Open dinner slot"}. Open Week Plan." data-date="${day.date}">
               <div>
                 <div class="day-head">
                   <span>${day.label}</span>
@@ -866,8 +903,21 @@
       renderToday();
     });
     document.getElementById("quickPostureBtn").onclick = runSafe(startGuidedPostureReset);
+    container.querySelectorAll("[data-onboard-go]").forEach((btn) => {
+      btn.onclick = () => {
+        const dest = btn.dataset.onboardGo;
+        if (dest === "atlas") {
+          state.gymTab = "atlas";
+          switchView("gym");
+        } else {
+          switchView(dest);
+        }
+      };
+    });
     container.querySelectorAll(".day-tile").forEach((el) => {
-      el.onclick = () => switchView("planner");
+      const go = () => switchView("planner");
+      el.onclick = go;
+      bindActivateKey(el, go);
     });
   }
 
@@ -1333,7 +1383,7 @@
 
   async function openAssignDayModal(recipeId, defaultServings = null) {
     const start = state.weekStart || state.dashboard?.week_start;
-    const todayStr = state.dashboard?.today || new Date().toISOString().slice(0, 10);
+    const todayStr = state.dashboard?.today || localTodayISO();
     const planRes = await api(`/api/plan?week_start=${encodeURIComponent(start)}`);
     const byDate = {};
     (planRes.entries || []).forEach((e) => { if (e.slot === "dinner") byDate[e.plan_date] = e; });
@@ -1360,7 +1410,7 @@
           </div>
           <div class="row" style="padding-top:20px;">
             <input type="checkbox" id="assignLeftover" />
-            <label for="assignLeftover" style="font-size:13px;cursor:pointer;">Leftovers (0× shop)</label>
+            <label for="assignLeftover" style="font-size:13px;cursor:pointer;">Use Leftovers</label>
           </div>
         </div>
       `,
@@ -1445,7 +1495,7 @@
         <label class="row" style="gap:4px;font-size:11.5px;color:var(--muted);cursor:pointer;">
           <input type="checkbox" class="ing-opt" ${i.optional ? "checked" : ""} /> Opt
         </label>
-        <button class="icon-btn sm" type="button" title="Remove">✕</button>
+        <button class="icon-btn sm" type="button" aria-label="Remove ingredient" title="Remove">✕</button>
       `;
       const nameInp = row.querySelector(".ing-name");
       const aisleSel = row.querySelector(".ing-aisle");
@@ -1506,7 +1556,7 @@
   /* ================= WEEK PLANNER ================= */
   function renderPlanner(planRes) {
     const container = document.getElementById("view-planner");
-    const todayStr = state.dashboard?.today || new Date().toISOString().slice(0, 10);
+    const todayStr = state.dashboard?.today || localTodayISO();
     const training = new Set(state.settings.training_days || [0, 1, 3, 4]);
     const byDate = {};
     (planRes.entries || []).forEach((e) => { if (e.slot === "dinner") byDate[e.plan_date] = e; });
@@ -1538,7 +1588,7 @@
           </div>
           <div class="btn-row">
             ${entry ? `<button class="chip-btn" data-cook-rid="${entry.recipe_id}">Cook</button>` : ""}
-            ${entry ? `<button class="chip-btn amber ${entry.is_leftover ? "active" : ""}" data-leftover-id="${entry.id}" data-leftover="${entry.is_leftover ? 0 : 1}" title="Batch leftovers won't add duplicate ingredients to your grocery list">${entry.is_leftover ? "Leftovers ✓" : "Leftovers (0× shop)"}</button>` : ""}
+            ${entry ? `<button class="chip-btn amber ${entry.is_leftover ? "active" : ""}" data-leftover-id="${entry.id}" data-leftover="${entry.is_leftover ? 0 : 1}" title="Batch leftovers won't add duplicate ingredients to your grocery list">${entry.is_leftover ? "Leftovers ✓" : "Use Leftovers"}</button>` : ""}
             ${entry ? `<button class="chip-btn ${entry.cooked ? "active" : ""}" data-cooked-id="${entry.id}" data-cooked="${entry.cooked ? 0 : 1}">${entry.cooked ? "Cooked ✓" : "Mark Cooked"}</button>` : ""}
           </div>
         </div>
@@ -1580,7 +1630,7 @@
           body: JSON.stringify({ is_leftover: nextVal }),
         });
         await refreshCore();
-        toast(nextVal ? "Marked as Leftovers (0× shop)" : "Included in Grocery List again");
+        toast(nextVal ? "Marked as Leftovers — skipped from Grocery List" : "Included in Grocery List again");
         await renderActiveView();
       });
     });
@@ -1614,15 +1664,12 @@
     const container = document.getElementById("view-grocery");
     container.innerHTML = `
       <div class="card mb-16">
-        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:stretch;">
-          <form id="manualAddForm" class="row" style="flex:1;flex-wrap:wrap;min-width:260px;">
-            <input class="input" id="mName" style="flex:2;min-width:180px;" placeholder="Quick add extra item (e.g. bananas, oat milk, dish soap)" />
-            <input class="input" id="mQty" style="width:78px;" placeholder="Qty" />
-            <input class="input" id="mUnit" style="width:86px;" placeholder="Unit" />
-            <button class="primary-btn" type="submit">+ Add</button>
-          </form>
-          <button class="ghost-btn" id="copyGroceryTextBtn" type="button" title="Copy unchecked items grouped by aisle for your phone notes app">Copy List</button>
-        </div>
+        <form id="manualAddForm" class="row" style="flex:1;flex-wrap:wrap;min-width:0;">
+          <input class="input" id="mName" style="flex:2;min-width:180px;" placeholder="Quick add extra item (e.g. bananas, oat milk, dish soap)" />
+          <input class="input" id="mQty" style="width:78px;" placeholder="Qty" />
+          <input class="input" id="mUnit" style="width:86px;" placeholder="Unit" />
+          <button class="primary-btn" type="submit">+ Add</button>
+        </form>
       </div>
 
       ${g.skipped_pantry.length ? `
@@ -1674,26 +1721,68 @@
       await renderActiveView();
     });
     const editBtn = document.getElementById("editPantryShortcut");
-    if (editBtn) editBtn.onclick = () => switchView("settings");
-
-    const copyGroBtn = document.getElementById("copyGroceryTextBtn");
-    if (copyGroBtn) copyGroBtn.onclick = copyGroceryText;
+    if (editBtn) {
+      editBtn.onclick = runSafe(async () => {
+        await switchView("settings");
+        const pInp = document.getElementById("pName");
+        if (pInp) {
+          pInp.scrollIntoView({ behavior: "smooth", block: "center" });
+          pInp.focus();
+        }
+      });
+    }
 
     container.querySelectorAll('input[type="checkbox"][data-key]').forEach((cb) => {
       cb.onchange = runSafe(async () => {
-        const scrollY = window.scrollY;
+        const key = cb.dataset.key;
+        const checked = cb.checked;
         const row = cb.closest(".grocery-item");
-        if (row) row.classList.toggle("checked", cb.checked);
-        await api("/api/grocery/check", {
-          method: "POST",
-          body: JSON.stringify({
-            key: cb.dataset.key,
-            checked: cb.checked,
-            week_start: state.weekStart,
-          }),
-        });
-        await renderActiveView();
-        window.scrollTo(0, scrollY);
+        let itemRef = null;
+        if (state.grocery?.aisles) {
+          for (const bucket of state.grocery.aisles) {
+            const found = bucket.items.find((it) => it.key === key);
+            if (found) { itemRef = found; break; }
+          }
+        }
+        const prevChecked = itemRef ? !!itemRef.checked : !checked;
+        const applyCounts = (isChk) => {
+          if (itemRef) itemRef.checked = isChk;
+          if (row) row.classList.toggle("checked", isChk);
+          if (state.grocery?.aisles) {
+            let total = 0;
+            let done = 0;
+            for (const bucket of state.grocery.aisles) {
+              for (const it of bucket.items) {
+                total++;
+                if (it.checked) done++;
+              }
+            }
+            const rem = Math.max(0, total - done);
+            state.grocery.checked_count = done;
+            state.grocery.remaining_count = rem;
+            const badgeEl = document.getElementById("groceryBadge");
+            if (badgeEl) badgeEl.textContent = rem;
+            const subEl = document.getElementById("pageSubtitle");
+            if (subEl && state.view === "grocery") {
+              subEl.textContent = `${rem} remaining · merged from week of ${state.grocery.week_start}`;
+            }
+          }
+        };
+        applyCounts(checked);
+        try {
+          await api("/api/grocery/check", {
+            method: "POST",
+            body: JSON.stringify({
+              key,
+              checked,
+              week_start: state.weekStart,
+            }),
+          });
+        } catch (err) {
+          cb.checked = prevChecked;
+          applyCounts(prevChecked);
+          throw err;
+        }
       });
     });
     container.querySelectorAll("[data-del-manual]").forEach((btn) => {
@@ -1740,7 +1829,7 @@
       <div class="row-between mb-16">
         <div class="subtabs">
           <button class="subtab-btn ${state.gymTab === "routines" ? "active" : ""}" data-gtab="routines">Workout Routines (${state.templates.length})</button>
-          <button class="subtab-btn ${state.gymTab === "atlas" ? "active" : ""}" data-gtab="atlas">Exercise Atlas — Photos &amp; Anatomy (${state.exercises.length})</button>
+          <button class="subtab-btn ${state.gymTab === "atlas" ? "active" : ""}" data-gtab="atlas">Form Atlas (${state.exercises.length})</button>
         </div>
         <button class="ghost-btn" id="gymPostureQuickBtn">3-Min Desk Posture Reset</button>
       </div>
@@ -1815,7 +1904,7 @@
                 <span class="badge food">${esc(ex.tempo || "2-0-1-0")}</span>
               </div>
               <h3 style="margin:0;font-size:17px;">${esc(ex.name)}</h3>
-              ${ex.custom_media ? `
+              ${window.Diagrams.isSafeCustomMedia(ex.custom_media) ? `
                 <div class="atlas-thumb-custom">
                   <img src="${esc(ex.custom_media)}" alt="${esc(ex.name)} custom media" loading="lazy" />
                   <span class="atlas-thumb-tag">Custom Media</span>
@@ -1901,11 +1990,11 @@
     const rom = ex.rom_landmarks || {};
     const variantBar = `
       <div class="variant-bar">
-        <span class="variant-bar-lbl">Layout Variation</span>
+        <span class="variant-bar-lbl">Layout</span>
         <div class="btn-row" style="gap:5px;">
-          <button type="button" class="variant-btn ${variant === "atlas" ? "active" : ""}" data-fv="atlas">A · Atlas Full</button>
-          <button type="button" class="variant-btn ${variant === "floor" ? "active" : ""}" data-fv="floor">B · Gym Floor (Quick)</button>
-          <button type="button" class="variant-btn ${variant === "split" ? "active" : ""}" data-fv="split">C · Coach Split</button>
+          <button type="button" class="variant-btn ${variant === "atlas" ? "active" : ""}" data-fv="atlas">Full</button>
+          <button type="button" class="variant-btn ${variant === "floor" ? "active" : ""}" data-fv="floor">Quick Floor</button>
+          <button type="button" class="variant-btn ${variant === "split" ? "active" : ""}" data-fv="split">Split</button>
         </div>
       </div>
     `;
@@ -1924,7 +2013,7 @@
     const specsStrip = `
       <div class="specs-strip">
         <div class="spec-pill">
-          <div class="spec-lbl">Tempo (Ecc–Pause–Con–Top)</div>
+          <div class="spec-lbl">Tempo (Down · Pause · Up · Top)</div>
           <div class="spec-val">${esc(ex.tempo || "2-0-1-0")}</div>
         </div>
         <div class="spec-pill">
@@ -2036,14 +2125,14 @@
     `;
     openModal(`${ex.name} — Form & Anatomy Guide`, body, footer, true);
     document.getElementById("closeExGuideBtn").onclick = closeModal;
-    document.getElementById("guideEditExBtn").onclick = () => openExerciseEditor(ex);
+    document.getElementById("guideEditExBtn").onclick = () => openExerciseEditor(ex, { onCloseReturn: () => openExerciseGuide(ex.id) });
     document.querySelectorAll("[data-fv]").forEach((btn) => {
       btn.onclick = () => openExerciseGuide(exerciseId, btn.dataset.fv);
     });
   }
 
   /* ================= CREATE / EDIT EXERCISE MODAL ================= */
-  function openExerciseEditor(existingEx = null) {
+  function openExerciseEditor(existingEx = null, opts = {}) {
     const isEdit = !!existingEx;
     const ex = existingEx || {
       name: "",
@@ -2165,7 +2254,9 @@
         <button class="primary-btn iron" id="exSave">${isEdit ? "Save Changes" : "Create Exercise"}</button>
       </div>
     `;
-    openModal(isEdit ? `Edit Exercise — ${ex.name}` : "New Exercise", body, footer, true);
+    openModal(isEdit ? `Edit Exercise — ${ex.name}` : "New Exercise", body, footer, true, {
+      onCloseReturn: opts.onCloseReturn || null,
+    });
 
     const patSel = document.getElementById("exPattern");
     const patPrev = document.getElementById("exPatternPreview");
@@ -2242,19 +2333,43 @@
         if (file.size > MAX_MEDIA_BYTES) {
           return toast("File exceeds 5 MB limit.");
         }
+        const statusEl = prevWrap ? prevWrap.querySelector(".media-upload-status") : null;
+        if (dropEl) dropEl.classList.add("is-loading");
+        if (prevWrap) {
+          const uploadingNote = document.createElement("div");
+          uploadingNote.className = "subtitle media-upload-status";
+          uploadingNote.textContent = "Uploading media…";
+          prevWrap.appendChild(uploadingNote);
+        }
+        const clearUploading = () => {
+          if (dropEl) dropEl.classList.remove("is-loading");
+          prevWrap?.querySelectorAll(".media-upload-status").forEach((n) => n.remove());
+          if (statusEl) statusEl.remove();
+        };
         const reader = new FileReader();
-        reader.onload = runSafe(async () => {
-          const dataUrl = String(reader.result || "");
-          const res = await api(`/api/exercises/${ex.id}/media`, {
-            method: "POST",
-            body: JSON.stringify({ filename: file.name, data_url: dataUrl }),
-          });
-          currentCustomMedia = res.custom_media || "";
-          ex.custom_media = currentCustomMedia;
-          paintMediaPreview();
-          await ensureExercisesLoaded(true);
-          toast("Custom media uploaded ✓");
-        });
+        reader.onerror = () => {
+          clearUploading();
+          toast("Could not read selected image file.");
+        };
+        reader.onload = async () => {
+          try {
+            const dataUrl = String(reader.result || "");
+            const res = await api(`/api/exercises/${ex.id}/media`, {
+              method: "POST",
+              body: JSON.stringify({ filename: file.name, data_url: dataUrl }),
+            });
+            currentCustomMedia = res.custom_media || "";
+            ex.custom_media = currentCustomMedia;
+            paintMediaPreview();
+            await ensureExercisesLoaded(true);
+            toast("Custom media uploaded ✓");
+          } catch (err) {
+            console.error(err);
+            toast(err?.message || "Upload failed");
+          } finally {
+            clearUploading();
+          }
+        };
         reader.readAsDataURL(file);
       };
 
@@ -2279,7 +2394,7 @@
         if (!confirm(`Delete "${ex.name}" from your exercise library?\n\nWarning: this also removes any logged sets for "${ex.name}" in workout history and drops it from saved templates.`)) return;
         await api(`/api/exercises/${ex.id}`, { method: "DELETE" });
         await ensureExercisesLoaded(true);
-        closeModal();
+        closeModal(true, { skipReturn: true });
         toast(`Deleted ${ex.name}`);
         await renderActiveView();
       });
@@ -2394,9 +2509,9 @@
             <input class="input" type="number" min="1" title="${isTimed ? "Max sec" : "Max reps"}" data-ti="${idx}" data-tf="rep_max" value="${it.rep_max}" style="padding:5px 6px;" />
             <input class="input" type="number" min="15" step="15" title="Rest (s)" data-ti="${idx}" data-tf="rest_sec" value="${it.rest_sec}" style="padding:5px 6px;" />
             <div class="row" style="gap:4px;">
-              <button type="button" class="icon-btn sm" data-tmove="${idx}:-1" ${idx === 0 ? "disabled" : ""} title="Move up">↑</button>
-              <button type="button" class="icon-btn sm" data-tmove="${idx}:1" ${idx === items.length - 1 ? "disabled" : ""} title="Move down">↓</button>
-              <button type="button" class="icon-btn sm" data-tdel="${idx}" title="Remove">✕</button>
+              <button type="button" class="icon-btn sm" data-tmove="${idx}:-1" ${idx === 0 ? "disabled" : ""} title="Move up" aria-label="Move ${esc(ex.name)} up">↑</button>
+              <button type="button" class="icon-btn sm" data-tmove="${idx}:1" ${idx === items.length - 1 ? "disabled" : ""} title="Move down" aria-label="Move ${esc(ex.name)} down">↓</button>
+              <button type="button" class="icon-btn sm" data-tdel="${idx}" title="Remove" aria-label="Remove ${esc(ex.name)}">✕</button>
             </div>
           </div>
         `;
@@ -2515,12 +2630,23 @@
   function openWorkoutModalUI() {
     const lw = state.liveWorkout;
     if (!lw) return;
+    const lwModal = document.getElementById("workoutModal");
+    if (lwModal.classList.contains("hidden") && document.activeElement instanceof HTMLElement) {
+      _workoutPrevFocus = document.activeElement;
+    }
     document.getElementById("lwTitle").textContent = lw.name;
     document.getElementById("lwSubtitle").textContent = "Pre-filled from your last session & progression targets · Draft auto-saves locally";
     document.getElementById("lwNotes").value = lw.notes || "";
     renderLiveWorkoutBody();
-    document.getElementById("workoutModal").classList.remove("hidden");
+    lwModal.classList.remove("hidden");
     startElapsedClock();
+  }
+
+  function restoreWorkoutFocus() {
+    if (_workoutPrevFocus && document.body.contains(_workoutPrevFocus)) {
+      try { _workoutPrevFocus.focus(); } catch (_) {}
+    }
+    _workoutPrevFocus = null;
   }
 
   function startElapsedClock() {
@@ -2631,23 +2757,27 @@
 
           ${ex.sets.map((s, si) => `
             <div class="set-row ${hideWeight ? "timed-only" : ""}">
-              <span class="subtitle" style="font-weight:700;">${si + 1}</span>
-              <select class="select" data-f="set_type" data-ei="${ei}" data-si="${si}" style="padding:5px 6px;font-size:12px;">
-                <option value="working" ${s.set_type === "working" ? "selected" : ""}>Work</option>
-                <option value="warmup" ${s.set_type === "warmup" ? "selected" : ""}>Warm</option>
-                <option value="amrap" ${s.set_type === "amrap" ? "selected" : ""}>AMRAP</option>
-              </select>
-              ${hideWeight ? "" : `
-                <div class="weight-stepper">
-                  <button type="button" class="weight-bump-btn" data-bump-w="${ei}:${si}:-2.5" title="Decrease by 2.5 kg" aria-label="Decrease weight by 2.5 kg">-2.5</button>
-                  <input class="input" type="number" step="0.5" min="0" data-f="weight_kg" data-ei="${ei}" data-si="${si}" value="${s.weight_kg}" />
-                  <button type="button" class="weight-bump-btn" data-bump-w="${ei}:${si}:2.5" title="Increase by 2.5 kg" aria-label="Increase weight by 2.5 kg">+2.5</button>
-                </div>
-              `}
-              <input class="input" type="number" min="0" data-f="reps" data-ei="${ei}" data-si="${si}" value="${s.reps}" style="padding:6px 8px;" />
-              <input class="input" type="number" step="0.5" min="5" max="10" placeholder="—" data-f="rpe" data-ei="${ei}" data-si="${si}" value="${s.rpe}" style="padding:6px 6px;" />
-              <button type="button" class="set-done-btn ${s.done ? "done" : ""}" data-toggle-done="${ei}:${si}">${s.done ? "✓" : "·"}</button>
-              <button type="button" class="icon-btn sm" data-del-set="${ei}:${si}" title="Remove set">✕</button>
+              <div class="set-row-top">
+                <span class="subtitle" style="font-weight:700;">${si + 1}</span>
+                <select class="select" data-f="set_type" data-ei="${ei}" data-si="${si}" aria-label="Set ${si + 1} type" style="padding:5px 6px;font-size:12px;">
+                  <option value="working" ${s.set_type === "working" ? "selected" : ""}>Work</option>
+                  <option value="warmup" ${s.set_type === "warmup" ? "selected" : ""}>Warm</option>
+                  <option value="amrap" ${s.set_type === "amrap" ? "selected" : ""}>AMRAP</option>
+                </select>
+                <button type="button" class="set-done-btn ${s.done ? "done" : ""}" data-toggle-done="${ei}:${si}" aria-label="Mark set ${si + 1} ${s.done ? "incomplete" : "done"}">${s.done ? "✓" : "·"}</button>
+                <button type="button" class="icon-btn sm set-del-btn" data-del-set="${ei}:${si}" title="Remove set" aria-label="Remove set ${si + 1}">✕</button>
+              </div>
+              <div class="set-row-metrics ${hideWeight ? "timed-only" : ""}">
+                ${hideWeight ? "" : `
+                  <div class="weight-stepper">
+                    <button type="button" class="weight-bump-btn" data-bump-w="${ei}:${si}:-2.5" title="Decrease by 2.5 kg" aria-label="Decrease weight by 2.5 kg">-2.5</button>
+                    <input class="input" type="number" step="0.5" min="0" data-f="weight_kg" data-ei="${ei}" data-si="${si}" value="${s.weight_kg}" aria-label="${esc(weightHeader)}" />
+                    <button type="button" class="weight-bump-btn" data-bump-w="${ei}:${si}:2.5" title="Increase by 2.5 kg" aria-label="Increase weight by 2.5 kg">+2.5</button>
+                  </div>
+                `}
+                <input class="input" type="number" min="0" data-f="reps" data-ei="${ei}" data-si="${si}" value="${s.reps}" aria-label="${esc(repsHeader)}" placeholder="${isTimed ? "sec" : "reps"}" style="padding:6px 8px;" />
+                <input class="input" type="number" step="0.5" min="5" max="10" placeholder="RPE" data-f="rpe" data-ei="${ei}" data-si="${si}" value="${s.rpe}" aria-label="Set ${si + 1} RPE" style="padding:6px 6px;" />
+              </div>
             </div>
           `).join("")}
         </div>
@@ -2959,6 +3089,7 @@
     });
     clearWorkoutDraft();
     document.getElementById("workoutModal").classList.add("hidden");
+    restoreWorkoutFocus();
     toast(`Workout saved (${res.saved_sets} sets logged)`);
     await refreshCore();
     await switchView("progress");
@@ -2978,30 +3109,47 @@
     for (const s of ordered) {
       for (const ex of s.exercises || []) {
         const isTimed = ex.metric_type === "timed_sec" || ex.metric_type === "per_side_sec";
-        let topScore = 0;
-        let topSet = null;
+        let topScoreWeighted = 0;
+        let topSetWeighted = null;
+        let topScoreRep = 0;
+        let topSetRep = null;
         for (const st of ex.sets || []) {
           if (st.set_type !== "working" || !st.done) continue;
           const w = Number(st.weight_kg || 0);
           const r = Number(st.reps || 0);
-          const score = isTimed || (ex.is_bodyweight && w <= 0) ? r : estimateE1RMClient(w, r);
-          if (score > topScore) {
-            topScore = score;
-            topSet = st;
+          if (isTimed || (ex.is_bodyweight && w <= 0)) {
+            if (r > topScoreRep) {
+              topScoreRep = r;
+              topSetRep = st;
+            }
+          } else {
+            const score = estimateE1RMClient(w, r);
+            if (score > topScoreWeighted) {
+              topScoreWeighted = score;
+              topSetWeighted = st;
+            }
           }
         }
-        if (!topSet || topScore <= 0) continue;
-        const prev = bestByEx.get(ex.exercise_id);
-        if (prev === undefined) {
-          // Establish initial baseline without flagging every first-ever workout set as a PR
-          bestByEx.set(ex.exercise_id, topScore);
-          bestMetricByEx.set(ex.exercise_id, { score: topScore, isTimed: isTimed || (ex.is_bodyweight && Number(topSet.weight_kg || 0) <= 0) });
-        } else if (topScore > prev + 0.01) {
-          bestByEx.set(ex.exercise_id, topScore);
-          bestMetricByEx.set(ex.exercise_id, { score: topScore, isTimed: isTimed || (ex.is_bodyweight && Number(topSet.weight_kg || 0) <= 0) });
-          prSetIds.add(topSet.id);
-          if (!prExercisesBySession.has(s.id)) prExercisesBySession.set(s.id, new Set());
-          prExercisesBySession.get(s.id).add(ex.exercise_id);
+        const candidates = [];
+        if (topSetWeighted && topScoreWeighted > 0) {
+          candidates.push({ mode: "e1rm", isTimed: false, score: topScoreWeighted, setObj: topSetWeighted });
+        }
+        if (topSetRep && topScoreRep > 0) {
+          candidates.push({ mode: "reps", isTimed: true, score: topScoreRep, setObj: topSetRep });
+        }
+        for (const c of candidates) {
+          const key = `${ex.exercise_id}:${c.mode}`;
+          const prev = bestByEx.get(key);
+          if (prev === undefined) {
+            bestByEx.set(key, c.score);
+            bestMetricByEx.set(key, { score: c.score, isTimed: c.isTimed });
+          } else if (c.score > prev + 0.01) {
+            bestByEx.set(key, c.score);
+            bestMetricByEx.set(key, { score: c.score, isTimed: c.isTimed });
+            prSetIds.add(c.setObj.id);
+            if (!prExercisesBySession.has(s.id)) prExercisesBySession.set(s.id, new Set());
+            prExercisesBySession.get(s.id).add(ex.exercise_id);
+          }
         }
       }
     }
@@ -3060,7 +3208,7 @@
         <div class="row-between mb-12">
           <div>
             <h3 style="margin:0;font-size:16px;">Strength Trend (Estimated 1RM / Top Set)</h3>
-            <p class="subtitle">Epley e1RM in kg (or reps/sec for bodyweight &amp; timed holds).</p>
+            <p class="subtitle">Estimated 1-rep max in kg (Epley formula), or reps/sec for bodyweight &amp; timed holds.</p>
           </div>
           ${hasProgress ? `
             <select class="select" id="progExSelect" style="max-width:260px;">
@@ -3081,7 +3229,7 @@
     if (sel) sel.onchange = runSafe(async () => { state.selectedExerciseId = Number(sel.value); await renderProgress(); });
 
     container.querySelectorAll("[data-toggle-sess]").forEach((el) => {
-      el.onclick = () => {
+      const toggle = () => {
         const sid = Number(el.dataset.toggleSess);
         if (state.expandedSessions.has(sid)) {
           state.expandedSessions.delete(sid);
@@ -3091,6 +3239,8 @@
         }
         renderProgress();
       };
+      el.onclick = toggle;
+      bindActivateKey(el, toggle);
     });
 
     container.querySelectorAll("[data-edit-sess]").forEach((btn) => {
@@ -3151,7 +3301,7 @@
     const prSetIds = prData?.prSetIds || new Set();
     return `
       <div class="card" data-sess-card="${s.id}">
-        <div class="row-between session-card-head" data-toggle-sess="${s.id}">
+        <div class="row-between session-card-head" role="button" tabindex="0" aria-expanded="${isExpanded ? "true" : "false"}" data-toggle-sess="${s.id}">
           <div>
             <strong>${esc(s.name)}</strong>
             ${s.is_demo ? `<span class="badge amber">Demo</span>` : ""}
@@ -3161,13 +3311,13 @@
           <div class="btn-row">
             <button type="button" class="chip-btn" data-edit-sess="${s.id}">${isEditing ? "Cancel Edit" : "Edit Sets"}</button>
             <button type="button" class="chip-btn">${isExpanded ? "Collapse ▲" : "Details ▼"}</button>
-            <button type="button" class="icon-btn sm" data-del-sess="${s.id}" title="Delete session">✕</button>
+            <button type="button" class="icon-btn sm" data-del-sess="${s.id}" title="Delete session" aria-label="Delete ${esc(s.name)}">✕</button>
           </div>
         </div>
         ${!isExpanded && s.notes ? `<p class="subtitle" style="margin-top:8px;">“${esc(s.notes)}”</p>` : ""}
         ${!isExpanded ? `
           <div class="tag-cloud mt-12">
-            ${s.exercises.map((ex) => {
+            ${s.exercises.filter((ex) => Array.isArray(ex.sets) && ex.sets.length > 0).map((ex) => {
               const isTimed = ex.metric_type === "timed_sec" || ex.metric_type === "per_side_sec";
               const top = ex.sets.reduce((best, cur) => (cur.weight_kg > best.weight_kg || (cur.weight_kg === best.weight_kg && cur.reps > best.reps) ? cur : best), ex.sets[0]);
               const isPr = sessPrEx?.has(ex.exercise_id);
@@ -3296,9 +3446,16 @@
             <input type="checkbox" id="showMacrosToggle" ${state.settings.show_macros ? "checked" : ""} />
             <span>Show optional macro estimates (kcal / P / C / F)</span>
           </label>
-          <div class="stack mt-12" style="border-top:1px solid var(--border);padding-top:12px;gap:8px;">
-            <div class="btn-row">
-              <a class="ghost-btn" href="/api/export" download="daily-fuel-backup.json" style="text-decoration:none;">Export JSON</a>
+          <div class="stack mt-12" style="border-top:1px solid var(--border);padding-top:14px;gap:10px;">
+            <div class="settings-action-row">
+              <span class="settings-action-label">Export</span>
+              <div class="btn-row">
+                <a class="ghost-btn" href="/api/export" download="daily-fuel-backup.json">Export JSON</a>
+                <a class="ghost-btn" href="/api/export/workouts.csv" download="daily-fuel-workouts.csv">Workouts CSV</a>
+              </div>
+            </div>
+            <div class="settings-action-row">
+              <span class="settings-action-label">Import</span>
               <div class="import-controls">
                 <select class="select import-mode-select" id="importModeSelect" aria-label="Import mode">
                   <option value="merge">Merge (safe)</option>
@@ -3307,9 +3464,13 @@
                 <input type="file" id="importJsonInput" accept=".json,application/json" class="hidden" />
                 <button class="ghost-btn" id="importJsonBtn" type="button">Import JSON</button>
               </div>
-              <a class="ghost-btn" href="/api/export/workouts.csv" download="daily-fuel-workouts.csv" style="text-decoration:none;">Workouts CSV</a>
-              <button class="ghost-btn" id="createDbSnapshotBtn" type="button">Save SQLite Snapshot</button>
-              <button class="danger-btn" id="clearDemoBtn" type="button">Clear Demo Sessions</button>
+            </div>
+            <div class="settings-action-row">
+              <span class="settings-action-label">Maintenance</span>
+              <div class="btn-row">
+                <button class="ghost-btn" id="createDbSnapshotBtn" type="button">Save SQLite Snapshot</button>
+                <button class="danger-btn" id="clearDemoBtn" type="button">Clear Demo Sessions</button>
+              </div>
             </div>
             <div class="subtitle" id="importStatusInfo" style="margin:0;"></div>
             <div class="subtitle" id="dbBackupsInfo" style="margin:0;">Checking local snapshots…</div>
@@ -3324,7 +3485,7 @@
           </form>
           <div class="tag-cloud" style="max-height:260px;overflow:auto;">
             ${state.pantry.map((p) => `
-              <button class="chip-btn ${p.in_stock ? "active" : ""}" data-pid="${p.id}" data-stock="${p.in_stock ? 0 : 1}" title="Toggle in stock">
+              <button class="chip-btn food ${p.in_stock ? "active" : ""}" data-pid="${p.id}" data-stock="${p.in_stock ? 0 : 1}" title="Toggle in stock">
                 ${p.in_stock ? "✓" : "○"} ${esc(p.name)}
               </button>
             `).join("")}
@@ -3436,6 +3597,7 @@
             const summary = `Imported ${parts.join(", ")} (${mode} mode${skipTotal > 0 ? ` · ${skipTotal} duplicate(s) skipped` : ""}).`;
             if (importStatusEl) importStatusEl.textContent = summary;
             toast(summary);
+            if (mode === "replace") state.matches = null;
             await refreshCore();
             await ensureExercisesLoaded(true);
             state.selectedExerciseId = null;
@@ -3497,6 +3659,7 @@
       saveWorkoutDraft();
       stopElapsedClock();
       document.getElementById("workoutModal").classList.add("hidden");
+      restoreWorkoutFocus();
       toast("Workout draft kept — tap Resume anytime");
       if (state.view === "today") renderToday();
       else if (state.view === "gym") renderGym();
@@ -3505,6 +3668,7 @@
       if (!confirm("Discard this workout session?")) return;
       clearWorkoutDraft();
       document.getElementById("workoutModal").classList.add("hidden");
+      restoreWorkoutFocus();
       toast("Workout discarded");
       if (state.view === "today") renderToday();
       else if (state.view === "gym") renderGym();
@@ -3518,15 +3682,18 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
-      closeMobileSidebar();
+      const sbEl = document.getElementById("sidebar");
       const appM = document.getElementById("appModal");
       const lwM = document.getElementById("workoutModal");
-      if (appM && !appM.classList.contains("hidden")) {
+      if (sbEl && sbEl.classList.contains("open")) {
+        closeMobileSidebar();
+      } else if (appM && !appM.classList.contains("hidden")) {
         closeModal();
       } else if (lwM && !lwM.classList.contains("hidden")) {
         saveWorkoutDraft();
         stopElapsedClock();
         lwM.classList.add("hidden");
+        restoreWorkoutFocus();
         if (state.view === "today") renderToday();
         else if (state.view === "gym") renderGym();
       }

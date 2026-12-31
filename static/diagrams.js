@@ -178,9 +178,17 @@
   }
 
   /* ================= 2. REAL 2-FRAME HUMAN DEMO, CUSTOM MEDIA & TEMPO ANIMATOR ================= */
+  const CUSTOM_MEDIA_RE = /^img\/custom\/[A-Za-z0-9._-]+$/;
+
+  function isSafeCustomMedia(raw) {
+    const s = String(raw || "").trim();
+    return s && !s.includes("..") && CUSTOM_MEDIA_RE.test(s);
+  }
+
   function renderRealDemoHTML(ex) {
     if (!ex) return "";
-    const customMedia = String(ex.custom_media || "").trim();
+    const rawMedia = String(ex.custom_media || "").trim();
+    const customMedia = isSafeCustomMedia(rawMedia) ? rawMedia : "";
     const slug = ex.demo_slug ? esc(ex.demo_slug) : "";
     if (!customMedia && !slug) return "";
 
@@ -863,7 +871,7 @@
     return `
       <div class="diagram-card">
         <div class="diagram-title">Prep &amp; Cook Flow (${total} min total)</div>
-        <svg viewBox="0 0 360 88" style="width:100%;height:auto;display:block;">
+        <svg viewBox="0 0 360 88" role="img" aria-label="Prep and cook flow (${total} min total) and plate balance: ${proteinCnt} protein, ${produceCnt} produce, ${baseCnt} carbs and flavor" style="width:100%;height:auto;display:block;">
           <text x="20" y="16" fill="var(--muted)" font-size="10.5" font-weight="600">PREP ${prep}m (${prepPct}%)</text>
           <text x="340" y="16" text-anchor="end" fill="var(--muted)" font-size="10.5" font-weight="600">COOK ${cook}m (${cookPct}%)</text>
           <rect x="20" y="22" width="${Math.max(24, Math.round(320 * (prepPct / 100)))}" height="12" rx="6" fill="var(--amber)" />
@@ -886,6 +894,7 @@
     WGER_FRONT_IDS,
     WGER_BACK_IDS,
     MOVEMENT_PATTERNS,
+    isSafeCustomMedia,
     renderMuscleMapSVG,
     renderMovementSVG,
     renderRealDemoHTML,

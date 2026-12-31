@@ -92,12 +92,12 @@
             <button class="chip-btn" id="restPlus30" type="button">+30s</button>
             <button class="chip-btn" id="restSkip" type="button">Skip</button>
           </div>
-          <button class="icon-btn" id="lwClose" type="button" title="Minimize (keeps draft saved)">✕</button>
+          <button class="icon-btn" id="lwClose" type="button" title="Minimize (keeps draft saved)" aria-label="Minimize live workout">✕</button>
         </div>
       </div>
       <div class="modal-body" id="lwBody"></div>
       <div class="modal-footer">
-        <input type="text" id="lwNotes" class="input" style="flex:1;min-width:220px;" placeholder="Session notes (how did energy/form feel?)" />
+        <input type="text" id="lwNotes" class="input" style="flex:1;min-width:220px;" placeholder="Session notes (how did energy/form feel?)" aria-label="Session notes" />
         <div class="btn-row">
           <button class="ghost-btn" id="lwCancel" type="button">Discard</button>
           <button class="primary-btn iron" id="lwSave" type="button">Finish &amp; Save Workout</button>
@@ -111,7 +111,7 @@
     <div class="modal" id="appModalBox" role="dialog" aria-modal="true" aria-labelledby="appModalTitle">
       <div class="modal-header">
         <h2 id="appModalTitle">Dialog</h2>
-        <button class="icon-btn" id="appModalClose" type="button" title="Close">✕</button>
+        <button class="icon-btn" id="appModalClose" type="button" title="Close" aria-label="Close dialog">✕</button>
       </div>
       <div class="modal-body" id="appModalBody"></div>
       <div class="modal-footer" id="appModalFooter"></div>

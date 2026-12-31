@@ -14,11 +14,23 @@ from logic import current_week_start, guess_aisle, normalize_name
 DEFAULT_DB_PATH = Path(__file__).parent / "data" / "app.db"
 
 
+def _safe_json_loads(raw: Any, default: Any) -> Any:
+    if raw in (None, ""):
+        return default
+    if not isinstance(raw, str):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return default
+
+
 @contextlib.contextmanager
 def get_conn(db_path: Path = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=15.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000;")
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA journal_mode = WAL;")
     try:
@@ -166,7 +178,8 @@ def init_db(db_path: Path = DEFAULT_DB_PATH, seed_demo: bool = True) -> None:
                 load_mode TEXT NOT NULL DEFAULT 'barbell_20kg',
                 is_unilateral INTEGER NOT NULL DEFAULT 0,
                 rom_landmarks_json TEXT NOT NULL DEFAULT '{}',
-                custom_media TEXT NOT NULL DEFAULT ''
+                custom_media TEXT NOT NULL DEFAULT '',
+                is_customized INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS workout_templates (
@@ -1620,7 +1633,8 @@ def _upgrade_existing_exercises(conn: sqlite3.Connection) -> None:
     for ex in EXERCISE_LIBRARY:
         row = conn.execute(
             """
-            SELECT id, posture_cues_json, demo_slug, image_slug, wger_primary_json, movement_pattern
+            SELECT id, posture_cues_json, demo_slug, image_slug, wger_primary_json,
+                   movement_pattern, is_customized
             FROM exercises WHERE name = ?
             """,
             (ex["name"],),
@@ -1957,9 +1971,9 @@ def serialize_recipe(row: sqlite3.Row) -> dict[str, Any]:
         "kcal": d.get("kcal"),
         "carbs_g": d.get("carbs_g"),
         "fat_g": d.get("fat_g"),
-        "tags": json.loads(d.get("tags_json") or "[]"),
-        "ingredients": json.loads(d.get("ingredients_json") or "[]"),
-        "steps": json.loads(d.get("steps_json") or "[]"),
+        "tags": _safe_json_loads(d.get("tags_json"), []),
+        "ingredients": _safe_json_loads(d.get("ingredients_json"), []),
+        "steps": _safe_json_loads(d.get("steps_json"), []),
         "notes": d.get("notes") or "",
         "is_demo": bool(d.get("is_demo")),
     }
@@ -1995,17 +2009,41 @@ def default_wger_for_group(group: str) -> tuple[list[int], list[int]]:
 
 def serialize_exercise(row: sqlite3.Row) -> dict[str, Any]:
     d = dict(row)
-    prim = json.loads(d.get("primary_muscles_json") or "[]")
-    sec = json.loads(d.get("secondary_muscles_json") or "[]")
+    prim = _safe_json_loads(d.get("primary_muscles_json"), [])
+    sec = _safe_json_loads(d.get("secondary_muscles_json"), [])
+    if not isinstance(prim, list):
+        prim = []
+    if not isinstance(sec, list):
+        sec = []
     if not prim:
         prim, sec = default_muscles_for_group(d.get("muscle_group", ""))
-    wger_prim = json.loads(d.get("wger_primary_json") or "[]")
-    wger_sec = json.loads(d.get("wger_secondary_json") or "[]")
+    wger_prim = _safe_json_loads(d.get("wger_primary_json"), [])
+    wger_sec = _safe_json_loads(d.get("wger_secondary_json"), [])
+    if not isinstance(wger_prim, list):
+        wger_prim = []
+    if not isinstance(wger_sec, list):
+        wger_sec = []
     if not wger_prim and not wger_sec:
         wger_prim, wger_sec = default_wger_for_group(d.get("muscle_group", ""))
-    rom = json.loads(d.get("rom_landmarks_json") or "{}")
+    rom = _safe_json_loads(d.get("rom_landmarks_json"), {})
     if not isinstance(rom, dict):
         rom = {}
+    posture_cues = _safe_json_loads(d.get("posture_cues_json"), [])
+    execution_steps = _safe_json_loads(d.get("execution_steps_json"), [])
+    common_mistakes = _safe_json_loads(d.get("common_mistakes_json"), [])
+    stabilizers = _safe_json_loads(d.get("stabilizers_json"), [])
+    safe_wp: list[int] = []
+    for x in wger_prim:
+        try:
+            safe_wp.append(int(x))
+        except (TypeError, ValueError):
+            pass
+    safe_ws: list[int] = []
+    for x in wger_sec:
+        try:
+            safe_ws.append(int(x))
+        except (TypeError, ValueError):
+            pass
     return {
         "id": d["id"],
         "name": d["name"],
@@ -2017,15 +2055,15 @@ def serialize_exercise(row: sqlite3.Row) -> dict[str, Any]:
         "movement_pattern": d.get("movement_pattern") or "general",
         "primary_muscles": prim,
         "secondary_muscles": sec,
-        "posture_cues": json.loads(d.get("posture_cues_json") or "[]"),
-        "execution_steps": json.loads(d.get("execution_steps_json") or "[]"),
-        "common_mistakes": json.loads(d.get("common_mistakes_json") or "[]"),
+        "posture_cues": posture_cues if isinstance(posture_cues, list) else [],
+        "execution_steps": execution_steps if isinstance(execution_steps, list) else [],
+        "common_mistakes": common_mistakes if isinstance(common_mistakes, list) else [],
         "easy_swap": d.get("easy_swap") or "",
         "image_slug": d.get("image_slug") or "",
         "demo_slug": d.get("demo_slug") or "",
-        "wger_primary": [int(x) for x in wger_prim],
-        "wger_secondary": [int(x) for x in wger_sec],
-        "stabilizers": json.loads(d.get("stabilizers_json") or "[]"),
+        "wger_primary": safe_wp,
+        "wger_secondary": safe_ws,
+        "stabilizers": stabilizers if isinstance(stabilizers, list) else [],
         "tempo": d.get("tempo") or "2-0-1-0",
         "target_rir": d.get("target_rir") or "1–2 RIR",
         "metric_type": d.get("metric_type") or "weight_reps",
@@ -2038,7 +2076,9 @@ def serialize_exercise(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def serialize_template(row: sqlite3.Row, ex_by_id: dict[int, dict[str, Any]]) -> dict[str, Any]:
-    raw_items = json.loads(row["exercises_json"] or "[]")
+    raw_items = _safe_json_loads(row["exercises_json"], [])
+    if not isinstance(raw_items, list):
+        raw_items = []
     enriched = []
     for item in raw_items:
         eid = item.get("exercise_id")

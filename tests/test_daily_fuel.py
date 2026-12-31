@@ -968,7 +968,7 @@ class TestLogicAndDB(unittest.TestCase):
         self.assertEqual(guess_aisle("butternut squash"), "Produce")
         self.assertEqual(guess_aisle("peanut butter"), "Spices & Sauces")
         self.assertEqual(guess_aisle("ice cream"), "Frozen")
-        self.assertEqual(guess_aisle("pepperoni"), "Meat & Protein")
+        self.assertEqual(guess_aisle("pepperoni"), "Meat & Seafood")
         self.assertEqual(guess_aisle("popcorn"), "Drinks & Snacks")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1114,7 +1114,10 @@ class TestLogicAndDB(unittest.TestCase):
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(req)
-                self.assertEqual(ctx.exception.code, 400)
+                try:
+                    self.assertEqual(ctx.exception.code, 400)
+                finally:
+                    ctx.exception.close()
 
                 # 4. Safe MERGE mode skips duplicates & preserves is_customized=1 + does not double sets
                 before_recipes = len(exported["recipes"])
@@ -1198,6 +1201,241 @@ class TestLogicAndDB(unittest.TestCase):
                 self.assertTrue(ex0_restored["is_customized"])
                 self.assertEqual(ex0_restored["tempo"], "3-2-1-0")
                 self.assertEqual(ex0_restored["notes"], "v6 custom cue")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_v7_security_and_reliability_regressions(self):
+        # 1. Aisle fixes: pepperoni -> Meat & Seafood, egg noodle -> Pantry, garlic bread -> Bakery, cayenne/white pepper -> Spices
+        self.assertEqual(guess_aisle("pepperoni"), "Meat & Seafood")
+        self.assertEqual(guess_aisle("salami"), "Meat & Seafood")
+        self.assertEqual(guess_aisle("prosciutto"), "Meat & Seafood")
+        self.assertEqual(guess_aisle("chorizo"), "Meat & Seafood")
+        self.assertEqual(guess_aisle("egg noodles"), "Pantry & Dry Goods")
+        self.assertEqual(guess_aisle("garlic bread"), "Bakery")
+        self.assertEqual(guess_aisle("cayenne pepper"), "Spices & Sauces")
+        self.assertEqual(guess_aisle("white pepper"), "Spices & Sauces")
+
+        g = build_grocery_list(
+            plan_entries=[{"plan_date": "2026-12-28", "slot": "dinner", "recipe_id": 1, "servings": 2}],
+            recipes_by_id={
+                1: {
+                    "id": 1,
+                    "title": "Pepperoni Skillet",
+                    "servings": 2,
+                    "ingredients": [{"name": "pepperoni", "qty": 100, "unit": "g"}],
+                }
+            },
+            pantry_items=[],
+            manual_items=[],
+            checked_keys=set(),
+        )
+        aisles = {b["aisle"]: [it["name"] for it in b["items"]] for b in g["aisles"]}
+        self.assertIn("pepperoni", aisles.get("Meat & Seafood", []))
+        self.assertNotIn("Other", aisles)
+
+        # 2. suggest_progression() with increment_kg == 0 does not suggest bumping to same weight
+        sug = suggest_progression(
+            target_sets=3,
+            rep_min=6,
+            rep_max=8,
+            last_working_sets=[
+                {"set_type": "working", "weight_kg": 60, "reps": 8},
+                {"set_type": "working", "weight_kg": 60, "reps": 8},
+                {"set_type": "working", "weight_kg": 60, "reps": 8},
+            ],
+            increment_kg=0.0,
+        )
+        self.assertNotEqual(sug["action"], "increase_weight")
+        self.assertNotIn("bump to 60 kg", sug["summary"].lower())
+
+        # 3. DB + Live HTTP security & validation regressions
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "v7.db"
+            init_db(db, seed_demo=True)
+
+            # is_customized=1 survives init_db() even when demo_slug is cleared to empty string
+            with get_conn(db) as conn:
+                conn.execute(
+                    "UPDATE exercises SET demo_slug = '', tempo = '4-2-1-0', is_customized = 1 WHERE name = 'Barbell Bench Press'"
+                )
+            init_db(db, seed_demo=True)
+            with get_conn(db) as conn:
+                row = conn.execute(
+                    "SELECT tempo, demo_slug, is_customized FROM exercises WHERE name = 'Barbell Bench Press'"
+                ).fetchone()
+                self.assertEqual(row["is_customized"], 1)
+                self.assertEqual(row["tempo"], "4-2-1-0")
+                self.assertEqual(row["demo_slug"], "")
+
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            base = f"http://127.0.0.1:{port}"
+            try:
+                # CSV formula injection neutralization
+                _, ex_list = _http_json(f"{base}/api/exercises")
+                ex_id = ex_list["exercises"][0]["id"]
+                code, _ = _http_json(
+                    f"{base}/api/workouts/sessions",
+                    method="POST",
+                    payload={
+                        "name": "=CMD|' /C calc'!A0",
+                        "session_date": "2026-12-28",
+                        "duration_min": 30,
+                        "exercises": [
+                            {"exercise_id": ex_id, "sets": [{"weight_kg": 50, "reps": 8, "done": True}]}
+                        ],
+                    },
+                )
+                self.assertEqual(code, 201)
+                with urllib.request.urlopen(f"{base}/api/export/workouts.csv") as resp:
+                    csv_text = resp.read().decode("utf-8")
+                self.assertIn("'=CMD|", csv_text)
+
+                # Invalid import payloads rejected (custom_media, plan_date, metric_type)
+                for bad in (
+                    {"app": "daily-fuel-and-iron", "exercises": [{"name": "X", "muscle_group": "Chest", "custom_media": "../secret.png"}]},
+                    {"app": "daily-fuel-and-iron", "exercises": [{"name": "X", "muscle_group": "Chest", "custom_media": "https://evil.com/a.png"}]},
+                    {"app": "daily-fuel-and-iron", "exercises": [{"name": "X", "muscle_group": "Chest", "metric_type": "bogus"}]},
+                    {"app": "daily-fuel-and-iron", "meal_plan": [{"plan_date": "not-a-date"}]},
+                ):
+                    code, _ = _http_json(f"{base}/api/import", method="POST", payload=bad)
+                    self.assertEqual(code, 400, f"Expected 400 for {bad}, got {code}")
+
+                # tags: null must NOT shadow tags_json in import
+                code, _ = _http_json(
+                    f"{base}/api/import",
+                    method="POST",
+                    payload={
+                        "app": "daily-fuel-and-iron",
+                        "mode": "merge",
+                        "recipes": [
+                            {
+                                "title": "Null Tags Fallback Dish",
+                                "effort": "lazy",
+                                "prep_min": -5,
+                                "cook_min": -3,
+                                "servings": 2,
+                                "tags": None,
+                                "tags_json": '["Quick"]',
+                                "ingredients": [],
+                                "steps": ["Cook."],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(code, 200)
+                _, recs_res = _http_json(f"{base}/api/recipes")
+                nt = next(r for r in recs_res["recipes"] if r["title"] == "Null Tags Fallback Dish")
+                self.assertEqual(nt["tags"], ["Quick"])
+                self.assertEqual(nt["prep_min"], 0)
+                self.assertEqual(nt["cook_min"], 0)
+
+                # Negative reps / negative weight_kg / out-of-range RPE rejected
+                for bad_set in (
+                    {"weight_kg": 50, "reps": -1, "done": True},
+                    {"weight_kg": -10, "reps": 5, "done": True},
+                    {"weight_kg": 50, "reps": 5, "rpe": 11, "done": True},
+                    {"weight_kg": 50, "reps": 5, "rpe": -0.5, "done": True},
+                ):
+                    code, _ = _http_json(
+                        f"{base}/api/workouts/sessions",
+                        method="POST",
+                        payload={
+                            "name": "Bad Set",
+                            "session_date": "2026-12-28",
+                            "exercises": [{"exercise_id": ex_id, "sets": [bad_set]}],
+                        },
+                    )
+                    self.assertEqual(code, 400, f"Expected 400 for {bad_set}, got {code}")
+
+                # Invalid PUT /api/settings rejected
+                for bad_settings in (
+                    {"training_days": "mon,tue"},
+                    {"training_days": [0, 9]},
+                    {"default_servings": "two"},
+                    {"default_servings": True},
+                    {"water_glasses": -1},
+                    {"unit": "stone"},
+                    {"theme": "neon"},
+                    {"show_macros": "yes"},
+                ):
+                    code, _ = _http_json(f"{base}/api/settings", method="PUT", payload=bad_settings)
+                    self.assertEqual(code, 400, f"Expected 400 for {bad_settings}, got {code}")
+
+                # Cross-origin Origin header rejected with 403 on POST/PUT/DELETE
+                for method, path in (
+                    ("POST", "/api/pantry"),
+                    ("PUT", "/api/settings"),
+                    ("DELETE", "/api/pantry/999999"),
+                ):
+                    req = urllib.request.Request(
+                        f"{base}{path}",
+                        data=b"{}" if method != "DELETE" else None,
+                        method=method,
+                        headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req)
+                    try:
+                        self.assertEqual(ctx.exception.code, 403)
+                    finally:
+                        ctx.exception.close()
+
+                # Static path traversal rejected
+                for bad_path in ("/../server.py", "/%2e%2e/server.py", "/img/../../../app_db.py"):
+                    req = urllib.request.Request(f"{base}{bad_path}")
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req)
+                    try:
+                        self.assertEqual(ctx.exception.code, 404)
+                    finally:
+                        ctx.exception.close()
+
+                # Invalid week_start in POST /api/grocery/check rejected
+                code, _ = _http_json(
+                    f"{base}/api/grocery/check",
+                    method="POST",
+                    payload={"key": "auto:milk", "checked": True, "week_start": "bad-date"},
+                )
+                self.assertEqual(code, 400)
+
+                # Non-localhost Host header rejected with 403 on mutating requests
+                req = urllib.request.Request(
+                    f"{base}/api/pantry",
+                    data=b"{}",
+                    method="POST",
+                    headers={"Content-Type": "application/json", "Host": "evil.example:8761"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req)
+                try:
+                    self.assertEqual(ctx.exception.code, 403)
+                finally:
+                    ctx.exception.close()
+
+                # Tightened DELETE /api/grocery/manual/{id} only removes exact manual:{id} or *|manual:{id}
+                _, gm1 = _http_json(f"{base}/api/grocery/manual", method="POST", payload={"name": "Item 1"})
+                m1 = gm1["item"]["id"]
+                with get_conn(db) as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO grocery_checks (item_key, week_start) VALUES (?, ?), (?, ?), (?, ?)",
+                        (
+                            f"manual:{m1}", "2026-12-28",
+                            f"2026-12-28|manual:{m1}", "2026-12-28",
+                            f"2026-12-28|foo-manual:{m1}", "2026-12-28",
+                        ),
+                    )
+                code, _ = _http_json(f"{base}/api/grocery/manual/{m1}", method="DELETE")
+                self.assertEqual(code, 200)
+                with get_conn(db) as conn:
+                    rem_keys = {r["item_key"] for r in conn.execute("SELECT item_key FROM grocery_checks").fetchall()}
+                self.assertNotIn(f"manual:{m1}", rem_keys)
+                self.assertNotIn(f"2026-12-28|manual:{m1}", rem_keys)
+                self.assertIn(f"2026-12-28|foo-manual:{m1}", rem_keys)
             finally:
                 srv.shutdown()
                 srv.server_close()

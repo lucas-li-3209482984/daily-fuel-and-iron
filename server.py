@@ -114,11 +114,75 @@ def _remove_custom_media_file(rel_path: str | None) -> None:
         pass
 
 
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_CUSTOM_MEDIA_RE = re.compile(r"^img/custom/[A-Za-z0-9._-]+$")
+
+
+def _csv_safe(val: Any) -> Any:
+    if isinstance(val, str) and val.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + val
+    return val
+
+
+def _validate_custom_media(val: Any) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if ".." in s or not _CUSTOM_MEDIA_RE.fullmatch(s):
+        raise ValueError(f"Invalid custom_media path: {s}")
+    return s
+
+
+def _validate_iso_date(val: Any, label: str = "date") -> str:
+    s = str(val or "").strip()
+    if not s:
+        raise ValueError(f"Missing required {label}")
+    try:
+        date.fromisoformat(s)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {label}: expected YYYY-MM-DD, got '{s}'") from exc
+    return s
+
+
+def _validate_workout_set_values(weight_raw: Any, reps_raw: Any, rpe_raw: Any) -> tuple[float, int, float | None]:
+    weight = float(weight_raw or 0)
+    reps = int(reps_raw or 0)
+    if weight < 0:
+        raise ValueError("weight_kg cannot be negative")
+    if reps < 0:
+        raise ValueError("reps cannot be negative")
+    rpe_val: float | None = None
+    if rpe_raw not in (None, ""):
+        rpe_val = float(rpe_raw)
+        if not (0.0 <= rpe_val <= 10.0):
+            raise ValueError("rpe must be between 0 and 10")
+    return weight, reps, rpe_val
+
+
+def _host_without_port(host_header: str) -> str:
+    h = (host_header or "").strip().lower()
+    if not h:
+        return ""
+    if h.startswith("["):
+        end = h.find("]")
+        return h[1:end] if end != -1 else h
+    return h.split(":", 1)[0]
+
+
+def _pick_json_field(obj: dict[str, Any], primary_key: str, fallback_key: str, default: Any) -> str:
+    val = obj[primary_key] if obj.get(primary_key) is not None else obj.get(fallback_key)
+    return _to_json_str(val, default)
+
+
 def _create_sqlite_backup(db_path: Path, prefix: str = "app", keep: int = 12) -> dict[str, Any]:
     backup_dir = db_path.parent / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     dest = backup_dir / f"{prefix}-{ts}.db"
+    counter = 1
+    while dest.exists():
+        dest = backup_dir / f"{prefix}-{ts}-{counter}.db"
+        counter += 1
     src_conn = sqlite3.connect(str(db_path))
     dst_conn = sqlite3.connect(str(dest))
     try:
@@ -245,9 +309,15 @@ def _import_backup_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> di
             raise ValueError("Exercise entry missing required 'name'")
         if not str(ex.get("muscle_group", "")).strip():
             raise ValueError(f"Exercise '{ex.get('name')}' missing required 'muscle_group'")
+        _validate_custom_media(ex.get("custom_media"))
+        mt = str(ex.get("metric_type") or "weight_reps").strip()
+        if mt not in VALID_METRIC_TYPES:
+            raise ValueError(f"Exercise '{ex.get('name')}' has invalid metric_type '{mt}'")
+        lm = str(ex.get("load_mode") or "barbell_20kg").strip()
+        if lm not in VALID_LOAD_MODES:
+            raise ValueError(f"Exercise '{ex.get('name')}' has invalid load_mode '{lm}'")
     for mp in collections["meal_plan"]:
-        if not str(mp.get("plan_date", "")).strip():
-            raise ValueError("Meal plan entry missing required 'plan_date'")
+        _validate_iso_date(mp.get("plan_date"), "meal_plan.plan_date")
     for gm in collections["grocery_manual"]:
         if not str(gm.get("name", "")).strip():
             raise ValueError("Manual grocery entry missing required 'name'")
@@ -258,8 +328,11 @@ def _import_backup_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> di
         if not str(tpl.get("name", "")).strip():
             raise ValueError("Workout template entry missing required 'name'")
     for ws in collections["workout_sessions"]:
-        if not str(ws.get("name", "")).strip() or not str(ws.get("session_date", "")).strip():
-            raise ValueError("Workout session entry missing required 'name' or 'session_date'")
+        if not str(ws.get("name", "")).strip():
+            raise ValueError("Workout session entry missing required 'name'")
+        _validate_iso_date(ws.get("session_date"), "workout_session.session_date")
+    for st in collections["workout_sets"]:
+        _validate_workout_set_values(st.get("weight_kg"), st.get("reps"), st.get("rpe"))
 
     imported = {k: 0 for k in collection_keys}
     skipped = {k: 0 for k in collection_keys}
@@ -304,10 +377,12 @@ def _import_backup_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> di
         for r in collections["recipes"]:
             old_id = _safe_int_id(r.get("id"))
             title = str(r["title"]).strip()
-            tags_json = _to_json_str(r.get("tags", r.get("tags_json")), [])
-            ings_json = _to_json_str(r.get("ingredients", r.get("ingredients_json")), [])
-            steps_json = _to_json_str(r.get("steps", r.get("steps_json")), [])
+            tags_json = _pick_json_field(r, "tags", "tags_json", [])
+            ings_json = _pick_json_field(r, "ingredients", "ingredients_json", [])
+            steps_json = _pick_json_field(r, "steps", "steps_json", [])
             effort = str(r.get("effort") or "normal").strip() or "normal"
+            prep_min = max(0, int(r.get("prep_min") or 0))
+            cook_min = max(0, int(r.get("cook_min") or 0))
             if old_id is not None:
                 cur = conn.execute(
                     """
@@ -318,7 +393,7 @@ def _import_backup_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> di
                     """,
                     (
                         old_id, title, str(r.get("description") or "").strip(), effort,
-                        int(r.get("prep_min") or 0), int(r.get("cook_min") or 0), max(1, int(r.get("servings") or 2)),
+                        prep_min, cook_min, max(1, int(r.get("servings") or 2)),
                         _parse_optional_macro(r.get("protein_g")),
                         _parse_optional_macro(r.get("kcal")),
                         _parse_optional_macro(r.get("carbs_g"), allow_zero=True),
@@ -337,7 +412,7 @@ def _import_backup_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> di
                     """,
                     (
                         title, str(r.get("description") or "").strip(), effort,
-                        int(r.get("prep_min") or 0), int(r.get("cook_min") or 0), max(1, int(r.get("servings") or 2)),
+                        prep_min, cook_min, max(1, int(r.get("servings") or 2)),
                         _parse_optional_macro(r.get("protein_g")),
                         _parse_optional_macro(r.get("kcal")),
                         _parse_optional_macro(r.get("carbs_g"), allow_zero=True),
@@ -386,27 +461,27 @@ def _import_backup_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> di
                 group,
                 str(ex.get("equipment") or "Barbell").strip() or "Barbell",
                 int(bool(ex.get("is_bodyweight"))),
-                float(ex.get("increment_kg") if ex.get("increment_kg") is not None else 2.5),
+                max(0.0, float(ex.get("increment_kg") if ex.get("increment_kg") is not None else 2.5)),
                 str(ex.get("notes") or "").strip(),
                 str(ex.get("movement_pattern") or "general").strip() or "general",
-                _to_json_str(ex.get("primary_muscles", ex.get("primary_muscles_json")), prim_def),
-                _to_json_str(ex.get("secondary_muscles", ex.get("secondary_muscles_json")), sec_def),
-                _to_json_str(ex.get("posture_cues", ex.get("posture_cues_json")), []),
-                _to_json_str(ex.get("execution_steps", ex.get("execution_steps_json")), []),
-                _to_json_str(ex.get("common_mistakes", ex.get("common_mistakes_json")), []),
+                _pick_json_field(ex, "primary_muscles", "primary_muscles_json", prim_def),
+                _pick_json_field(ex, "secondary_muscles", "secondary_muscles_json", sec_def),
+                _pick_json_field(ex, "posture_cues", "posture_cues_json", []),
+                _pick_json_field(ex, "execution_steps", "execution_steps_json", []),
+                _pick_json_field(ex, "common_mistakes", "common_mistakes_json", []),
                 str(ex.get("easy_swap") or "").strip(),
                 str(ex.get("image_slug") or "").strip(),
                 str(ex.get("demo_slug") or "").strip(),
-                _to_json_str(ex.get("wger_primary", ex.get("wger_primary_json")), wp_def),
-                _to_json_str(ex.get("wger_secondary", ex.get("wger_secondary_json")), ws_def),
-                _to_json_str(ex.get("stabilizers", ex.get("stabilizers_json")), []),
+                _pick_json_field(ex, "wger_primary", "wger_primary_json", wp_def),
+                _pick_json_field(ex, "wger_secondary", "wger_secondary_json", ws_def),
+                _pick_json_field(ex, "stabilizers", "stabilizers_json", []),
                 str(ex.get("tempo") or "2-0-1-0").strip() or "2-0-1-0",
                 str(ex.get("target_rir") or "1–2 RIR").strip() or "1–2 RIR",
                 str(ex.get("metric_type") or "weight_reps").strip() or "weight_reps",
                 str(ex.get("load_mode") or "barbell_20kg").strip() or "barbell_20kg",
                 int(bool(ex.get("is_unilateral"))),
-                _to_json_str(ex.get("rom_landmarks", ex.get("rom_landmarks_json")), {}),
-                str(ex.get("custom_media") or "").strip(),
+                _pick_json_field(ex, "rom_landmarks", "rom_landmarks_json", {}),
+                _validate_custom_media(ex.get("custom_media")),
                 int(bool(ex.get("is_customized"))),
             )
             if old_id is not None:
@@ -630,14 +705,14 @@ def _import_backup_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> di
                 (
                     title, str(r.get("description") or "").strip(),
                     str(r.get("effort") or "normal").strip() or "normal",
-                    int(r.get("prep_min") or 0), int(r.get("cook_min") or 0), max(1, int(r.get("servings") or 2)),
+                    max(0, int(r.get("prep_min") or 0)), max(0, int(r.get("cook_min") or 0)), max(1, int(r.get("servings") or 2)),
                     _parse_optional_macro(r.get("protein_g")),
                     _parse_optional_macro(r.get("kcal")),
                     _parse_optional_macro(r.get("carbs_g"), allow_zero=True),
                     _parse_optional_macro(r.get("fat_g"), allow_zero=True),
-                    _to_json_str(r.get("tags", r.get("tags_json")), []),
-                    _to_json_str(r.get("ingredients", r.get("ingredients_json")), []),
-                    _to_json_str(r.get("steps", r.get("steps_json")), []),
+                    _pick_json_field(r, "tags", "tags_json", []),
+                    _pick_json_field(r, "ingredients", "ingredients_json", []),
+                    _pick_json_field(r, "steps", "steps_json", []),
                     str(r.get("notes") or "").strip(),
                     int(bool(r.get("is_demo"))),
                 ),
@@ -711,27 +786,27 @@ def _import_backup_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> di
                     name, group,
                     str(ex.get("equipment") or "Barbell").strip() or "Barbell",
                     int(bool(ex.get("is_bodyweight"))),
-                    float(ex.get("increment_kg") if ex.get("increment_kg") is not None else 2.5),
+                    max(0.0, float(ex.get("increment_kg") if ex.get("increment_kg") is not None else 2.5)),
                     str(ex.get("notes") or "").strip(),
                     str(ex.get("movement_pattern") or "general").strip() or "general",
-                    _to_json_str(ex.get("primary_muscles", ex.get("primary_muscles_json")), prim_def),
-                    _to_json_str(ex.get("secondary_muscles", ex.get("secondary_muscles_json")), sec_def),
-                    _to_json_str(ex.get("posture_cues", ex.get("posture_cues_json")), []),
-                    _to_json_str(ex.get("execution_steps", ex.get("execution_steps_json")), []),
-                    _to_json_str(ex.get("common_mistakes", ex.get("common_mistakes_json")), []),
+                    _pick_json_field(ex, "primary_muscles", "primary_muscles_json", prim_def),
+                    _pick_json_field(ex, "secondary_muscles", "secondary_muscles_json", sec_def),
+                    _pick_json_field(ex, "posture_cues", "posture_cues_json", []),
+                    _pick_json_field(ex, "execution_steps", "execution_steps_json", []),
+                    _pick_json_field(ex, "common_mistakes", "common_mistakes_json", []),
                     str(ex.get("easy_swap") or "").strip(),
                     str(ex.get("image_slug") or "").strip(),
                     str(ex.get("demo_slug") or "").strip(),
-                    _to_json_str(ex.get("wger_primary", ex.get("wger_primary_json")), wp_def),
-                    _to_json_str(ex.get("wger_secondary", ex.get("wger_secondary_json")), ws_def),
-                    _to_json_str(ex.get("stabilizers", ex.get("stabilizers_json")), []),
+                    _pick_json_field(ex, "wger_primary", "wger_primary_json", wp_def),
+                    _pick_json_field(ex, "wger_secondary", "wger_secondary_json", ws_def),
+                    _pick_json_field(ex, "stabilizers", "stabilizers_json", []),
                     str(ex.get("tempo") or "2-0-1-0").strip() or "2-0-1-0",
                     str(ex.get("target_rir") or "1–2 RIR").strip() or "1–2 RIR",
                     str(ex.get("metric_type") or "weight_reps").strip() or "weight_reps",
                     str(ex.get("load_mode") or "barbell_20kg").strip() or "barbell_20kg",
                     int(bool(ex.get("is_unilateral"))),
-                    _to_json_str(ex.get("rom_landmarks", ex.get("rom_landmarks_json")), {}),
-                    str(ex.get("custom_media") or "").strip(),
+                    _pick_json_field(ex, "rom_landmarks", "rom_landmarks_json", {}),
+                    _validate_custom_media(ex.get("custom_media")),
                     int(bool(ex.get("is_customized"))),
                 ),
             )
@@ -923,13 +998,27 @@ def _get_settings(conn) -> dict[str, Any]:
     raw = {r["key"]: r["value"] for r in rows}
     today_str = date.today().isoformat()
     water_date = raw.get("water_date", today_str)
-    water_glasses = int(raw.get("water_glasses", "0")) if water_date == today_str else 0
-    posture_resets = int(raw.get("posture_resets_today", "0")) if water_date == today_str else 0
+
+    def _safe_int(val: Any, default: int) -> int:
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return default
+
+    try:
+        training_days = json.loads(raw.get("training_days", "[0, 1, 3, 4]"))
+        if not isinstance(training_days, list) or not all(isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6 for d in training_days):
+            training_days = [0, 1, 3, 4]
+    except (TypeError, ValueError):
+        training_days = [0, 1, 3, 4]
+
+    water_glasses = max(0, _safe_int(raw.get("water_glasses", "0"), 0)) if water_date == today_str else 0
+    posture_resets = max(0, _safe_int(raw.get("posture_resets_today", "0"), 0)) if water_date == today_str else 0
     return {
         "unit": raw.get("unit", "kg"),
         "theme": raw.get("theme", "light"),
-        "training_days": json.loads(raw.get("training_days", "[0, 1, 3, 4]")),
-        "default_servings": int(raw.get("default_servings", "2")),
+        "training_days": training_days,
+        "default_servings": max(1, _safe_int(raw.get("default_servings", "2"), 2)),
         "hide_pantry_in_grocery": raw.get("hide_pantry_in_grocery", "true") == "true",
         "show_macros": raw.get("show_macros", "false") == "true",
         "water_date": today_str,
@@ -1376,12 +1465,26 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                 raise ValueError("JSON body must be an object")
             return parsed
 
+        def _check_local_origin(self) -> bool:
+            host = _host_without_port(self.headers.get("Host") or "")
+            if host and host not in _LOCAL_HOSTS:
+                self._send_json({"error": "Forbidden host"}, 403)
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                parsed_origin = urlparse(origin)
+                if parsed_origin.scheme not in ("http", "https") or (parsed_origin.hostname or "").lower() not in _LOCAL_HOSTS:
+                    self._send_json({"error": "Forbidden cross-origin request"}, 403)
+                    return False
+            return True
+
         def _serve_static(self, path: str) -> None:
             rel = path.lstrip("/")
             if not rel or rel == "/":
                 rel = "index.html"
+            static_root = STATIC_DIR.resolve()
             target = (STATIC_DIR / rel).resolve()
-            if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+            if not target.is_relative_to(static_root) or not target.is_file():
                 # Return real 404 for missing static assets with extensions so images/SW never cache HTML as 200
                 if Path(rel).suffix:
                     self._send_json({"error": "Asset not found"}, 404)
@@ -1691,8 +1794,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                             reps = int(r["reps"] or 0)
                             e1rm = round(estimate_e1rm(w, reps), 1) if (w > 0 and reps > 0 and r["set_type"] == "working") else ""
                             writer.writerow([
-                                r["session_date"], r["workout_name"], r["exercise_name"], r["muscle_group"],
-                                r["set_order"], r["set_type"], w, reps, r["rpe"] if r["rpe"] is not None else "",
+                                _csv_safe(r["session_date"]), _csv_safe(r["workout_name"]), _csv_safe(r["exercise_name"]), _csv_safe(r["muscle_group"]),
+                                r["set_order"], _csv_safe(r["set_type"]), w, reps, r["rpe"] if r["rpe"] is not None else "",
                                 int(bool(r["done"])), e1rm,
                             ])
                         data = buf.getvalue().encode("utf-8")
@@ -1731,9 +1834,86 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                 self._send_json({"error": str(exc)}, 500)
 
         def do_POST(self) -> None:
+            if not self._check_local_origin():
+                return
             try:
                 path = unquote(urlparse(self.path).path)
                 body = self._read_json()
+                media_to_remove: str | None = None
+                post_response: tuple[dict[str, Any], int] | None = None
+
+                if re.fullmatch(r"/api/exercises/\d+/media", path):
+                    eid = int(path.split("/")[3])
+                    filename = str(body.get("filename") or "").strip()
+                    data_url = str(body.get("data_url") or "").strip()
+                    ext = Path(filename).suffix.lower()
+                    if ext not in ALLOWED_MEDIA_EXTS:
+                        self._send_json(
+                            {"error": f"Unsupported image extension '{ext or '(none)'}'. Allowed: .jpg, .jpeg, .png, .webp, .gif"},
+                            400,
+                        )
+                        return
+                    if not data_url.startswith("data:") or ";base64," not in data_url:
+                        self._send_json({"error": "Invalid data_url: expected base64 data URI"}, 400)
+                        return
+                    header, b64_part = data_url.split(";base64,", 1)
+                    mime = header[5:].split(";", 1)[0].strip().lower()
+                    if mime not in ALLOWED_MEDIA_MIMES:
+                        self._send_json({"error": f"Unsupported MIME type '{mime}'"}, 400)
+                        return
+                    b64_compact = "".join(b64_part.split())
+                    if len(b64_compact) > ((MAX_MEDIA_BYTES * 4) // 3) + 16:
+                        self._send_json({"error": "Image exceeds maximum allowed size of 5 MB"}, 400)
+                        return
+                    try:
+                        raw_bytes = base64.b64decode(b64_compact, validate=True)
+                    except (binascii.Error, ValueError):
+                        self._send_json({"error": "Invalid base64 image payload"}, 400)
+                        return
+                    if not raw_bytes:
+                        self._send_json({"error": "Uploaded image is empty"}, 400)
+                        return
+                    if len(raw_bytes) > MAX_MEDIA_BYTES:
+                        self._send_json({"error": "Image exceeds maximum allowed size of 5 MB"}, 400)
+                        return
+                    detected = _detect_image_magic(raw_bytes)
+                    expected_kind = "jpg" if ext in (".jpg", ".jpeg") else ext.lstrip(".")
+                    if not detected or detected != expected_kind or ALLOWED_MEDIA_MIMES[mime] != detected:
+                        self._send_json(
+                            {"error": "File contents do not match a valid image matching the file extension"},
+                            400,
+                        )
+                        return
+                    saved_ext = ".jpg" if ext == ".jpeg" else ext
+                    saved_name = f"ex-{eid}-{secrets.token_hex(4)}{saved_ext}"
+                    rel_path = f"img/custom/{saved_name}"
+                    target = (CUSTOM_MEDIA_DIR / saved_name).resolve()
+                    try:
+                        with get_conn(db_path) as conn:
+                            ex_row = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
+                            if not ex_row:
+                                self._send_json({"error": "Exercise not found"}, 404)
+                                return
+                            CUSTOM_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+                            target.write_bytes(raw_bytes)
+                            media_to_remove = dict(ex_row).get("custom_media") or ""
+                            conn.execute("UPDATE exercises SET custom_media = ? WHERE id = ?", (rel_path, eid))
+                            updated = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
+                            post_response = (
+                                {"ok": True, "custom_media": rel_path, "exercise": serialize_exercise(updated)},
+                                201,
+                            )
+                    except Exception:
+                        if target.is_file():
+                            try:
+                                target.unlink()
+                            except OSError:
+                                pass
+                        raise
+                    if media_to_remove:
+                        _remove_custom_media_file(media_to_remove)
+                    self._send_json(post_response[0], post_response[1])
+                    return
 
                 with get_conn(db_path) as conn:
                     if path == "/api/recipes":
@@ -1870,71 +2050,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                         return
 
                     if path.startswith("/api/exercises/") and path.endswith("/media"):
-                        m = re.fullmatch(r"/api/exercises/(\d+)/media", path)
-                        if not m:
-                            self._send_json({"error": "Invalid exercise ID"}, 400)
-                            return
-                        eid = int(m.group(1))
-                        ex_row = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
-                        if not ex_row:
-                            self._send_json({"error": "Exercise not found"}, 404)
-                            return
-                        filename = str(body.get("filename") or "").strip()
-                        data_url = str(body.get("data_url") or "").strip()
-                        ext = Path(filename).suffix.lower()
-                        if ext not in ALLOWED_MEDIA_EXTS:
-                            self._send_json(
-                                {"error": f"Unsupported image extension '{ext or '(none)'}'. Allowed: .jpg, .jpeg, .png, .webp, .gif"},
-                                400,
-                            )
-                            return
-                        if not data_url.startswith("data:") or ";base64," not in data_url:
-                            self._send_json({"error": "Invalid data_url: expected base64 data URI"}, 400)
-                            return
-                        header, b64_part = data_url.split(";base64,", 1)
-                        mime = header[5:].split(";", 1)[0].strip().lower()
-                        if mime not in ALLOWED_MEDIA_MIMES:
-                            self._send_json({"error": f"Unsupported MIME type '{mime}'"}, 400)
-                            return
-                        b64_compact = "".join(b64_part.split())
-                        # Quick upper-bound check before allocating full decoded buffer
-                        if len(b64_compact) > ((MAX_MEDIA_BYTES * 4) // 3) + 16:
-                            self._send_json({"error": "Image exceeds maximum allowed size of 5 MB"}, 400)
-                            return
-                        try:
-                            raw_bytes = base64.b64decode(b64_compact, validate=True)
-                        except (binascii.Error, ValueError):
-                            self._send_json({"error": "Invalid base64 image payload"}, 400)
-                            return
-                        if not raw_bytes:
-                            self._send_json({"error": "Uploaded image is empty"}, 400)
-                            return
-                        if len(raw_bytes) > MAX_MEDIA_BYTES:
-                            self._send_json({"error": "Image exceeds maximum allowed size of 5 MB"}, 400)
-                            return
-                        detected = _detect_image_magic(raw_bytes)
-                        expected_kind = "jpg" if ext in (".jpg", ".jpeg") else ext.lstrip(".")
-                        if not detected or detected != expected_kind or ALLOWED_MEDIA_MIMES[mime] != detected:
-                            self._send_json(
-                                {"error": "File contents do not match a valid image matching the file extension"},
-                                400,
-                            )
-                            return
-                        CUSTOM_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
-                        saved_ext = ".jpg" if ext == ".jpeg" else ext
-                        saved_name = f"ex-{eid}-{secrets.token_hex(4)}{saved_ext}"
-                        target = (CUSTOM_MEDIA_DIR / saved_name).resolve()
-                        target.write_bytes(raw_bytes)
-                        prev_media = dict(ex_row).get("custom_media") or ""
-                        if prev_media:
-                            _remove_custom_media_file(prev_media)
-                        rel_path = f"img/custom/{saved_name}"
-                        conn.execute("UPDATE exercises SET custom_media = ? WHERE id = ?", (rel_path, eid))
-                        updated = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
-                        self._send_json(
-                            {"ok": True, "custom_media": rel_path, "exercise": serialize_exercise(updated)},
-                            201,
-                        )
+                        self._send_json({"error": "Invalid exercise ID"}, 400)
                         return
 
                     if path == "/api/plan":
@@ -2020,7 +2136,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                     if path == "/api/grocery/check":
                         key = str(body.get("key", "")).strip()
                         checked = bool(body.get("checked", True))
-                        ws_str = str(body.get("week_start") or current_week_start().isoformat()).strip()
+                        ws_str = _validate_iso_date(body.get("week_start") or current_week_start().isoformat(), "week_start")
                         if not key:
                             self._send_json({"error": "key required"}, 400)
                             return
@@ -2216,14 +2332,14 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                             for idx, st in enumerate(ex_block.get("sets", []), start=1):
                                 if not st.get("done", True):
                                     continue
-                                reps = int(st.get("reps") or 0)
-                                weight = float(st.get("weight_kg") or 0)
+                                weight, reps, rpe = _validate_workout_set_values(
+                                    st.get("weight_kg"), st.get("reps"), st.get("rpe")
+                                )
                                 if reps <= 0 and weight <= 0:
                                     continue
                                 st_type = st.get("set_type", "working")
                                 if st_type not in ("warmup", "working", "amrap"):
                                     st_type = "working"
-                                rpe = float(st["rpe"]) if st.get("rpe") not in (None, "") else None
                                 conn.execute(
                                     """
                                     INSERT INTO workout_sets (session_id, exercise_id, set_order, set_type, weight_kg, reps, rpe, done)
@@ -2260,6 +2376,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                 self._send_json({"error": str(exc)}, 500)
 
         def do_PUT(self) -> None:
+            if not self._check_local_origin():
+                return
             try:
                 path = unquote(urlparse(self.path).path)
                 body = self._read_json()
@@ -2275,19 +2393,48 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                             "water_glasses",
                             "posture_resets_today",
                         }
+                        validated_updates: list[tuple[str, str]] = []
+                        for k, v in body.items():
+                            if k not in allowed:
+                                continue
+                            if k == "unit":
+                                s = str(v).strip().lower()
+                                if s not in ("kg", "lb"):
+                                    raise ValueError("unit must be 'kg' or 'lb'")
+                                val = s
+                            elif k == "theme":
+                                s = str(v).strip().lower()
+                                if s not in ("light", "dark"):
+                                    raise ValueError("theme must be 'light' or 'dark'")
+                                val = s
+                            elif k == "training_days":
+                                if not isinstance(v, list) or not all(
+                                    isinstance(d, int) and not isinstance(d, bool) and 0 <= d <= 6 for d in v
+                                ):
+                                    raise ValueError("training_days must be a list of integers from 0 to 6")
+                                val = json.dumps(sorted(set(v)))
+                            elif k == "default_servings":
+                                if isinstance(v, bool) or not isinstance(v, int) or not (1 <= v <= 16):
+                                    raise ValueError("default_servings must be an integer between 1 and 16")
+                                val = str(v)
+                            elif k in ("water_glasses", "posture_resets_today"):
+                                if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                                    raise ValueError(f"{k} must be a non-negative integer")
+                                val = str(v)
+                            elif k in ("hide_pantry_in_grocery", "show_macros"):
+                                if not isinstance(v, bool):
+                                    raise ValueError(f"{k} must be a boolean")
+                                val = "true" if v else "false"
+                            else:
+                                val = _setting_value_to_str(v)
+                            validated_updates.append((k, val))
+
                         if "water_glasses" in body or "posture_resets_today" in body:
                             conn.execute(
                                 "INSERT INTO settings (key, value) VALUES ('water_date', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                                 (date.today().isoformat(),),
                             )
-                        for k, v in body.items():
-                            if k not in allowed:
-                                continue
-                            val = (
-                                json.dumps(v)
-                                if isinstance(v, (list, dict))
-                                else ("true" if v is True else ("false" if v is False else str(v)))
-                            )
+                        for k, val in validated_updates:
                             conn.execute(
                                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                                 (k, val),
@@ -2533,14 +2680,14 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                                 for idx, st in enumerate(ex_block.get("sets", []), start=1):
                                     if not st.get("done", True):
                                         continue
-                                    reps = int(st.get("reps") or 0)
-                                    weight = float(st.get("weight_kg") or 0)
+                                    weight, reps, rpe = _validate_workout_set_values(
+                                        st.get("weight_kg"), st.get("reps"), st.get("rpe")
+                                    )
                                     if reps <= 0 and weight <= 0:
                                         continue
                                     st_type = st.get("set_type", "working")
                                     if st_type not in ("warmup", "working", "amrap"):
                                         st_type = "working"
-                                    rpe = float(st["rpe"]) if st.get("rpe") not in (None, "") else None
                                     conn.execute(
                                         """
                                         INSERT INTO workout_sets (session_id, exercise_id, set_order, set_type, weight_kg, reps, rpe, done)
@@ -2574,8 +2721,12 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                 self._send_json({"error": str(exc)}, 500)
 
         def do_DELETE(self) -> None:
+            if not self._check_local_origin():
+                return
             try:
                 path = unquote(urlparse(self.path).path)
+                media_to_remove: str | None = None
+                del_response: tuple[dict[str, Any], int] | None = None
                 with get_conn(db_path) as conn:
                     if path.startswith("/api/recipes/"):
                         rid = _parse_int_id(path)
@@ -2590,7 +2741,10 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                     if path.startswith("/api/grocery/manual/"):
                         mid = _parse_int_id(path)
                         conn.execute("DELETE FROM grocery_manual WHERE id = ?", (mid,))
-                        conn.execute("DELETE FROM grocery_checks WHERE item_key LIKE ?", (f"%manual:{mid}",))
+                        conn.execute(
+                            "DELETE FROM grocery_checks WHERE item_key = ? OR item_key LIKE ?",
+                            (f"manual:{mid}", f"%|manual:{mid}"),
+                        )
                         self._send_json({"deleted": True})
                         return
                     if path.startswith("/api/exercises/") and path.endswith("/media"):
@@ -2603,14 +2757,11 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                         if not ex_row:
                             self._send_json({"error": "Exercise not found"}, 404)
                             return
-                        prev_media = dict(ex_row).get("custom_media") or ""
-                        if prev_media:
-                            _remove_custom_media_file(prev_media)
+                        media_to_remove = dict(ex_row).get("custom_media") or ""
                         conn.execute("UPDATE exercises SET custom_media = '' WHERE id = ?", (eid,))
                         updated = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
-                        self._send_json({"ok": True, "deleted": True, "exercise": serialize_exercise(updated)})
-                        return
-                    if path.startswith("/api/exercises/"):
+                        del_response = ({"ok": True, "deleted": True, "exercise": serialize_exercise(updated)}, 200)
+                    elif path.startswith("/api/exercises/"):
                         eid = _parse_int_id(path)
                         ex_row = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
                         if not ex_row:
@@ -2621,20 +2772,23 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                         if cur.rowcount == 0:
                             self._send_json({"error": "Exercise not found"}, 404)
                             return
-                        if prev_media:
-                            _remove_custom_media_file(prev_media)
-                        self._send_json({"deleted": True})
-                        return
-                    if path.startswith("/api/workouts/templates/"):
+                        media_to_remove = prev_media
+                        del_response = ({"deleted": True}, 200)
+                    elif path.startswith("/api/workouts/templates/"):
                         tid = _parse_int_id(path)
                         conn.execute("DELETE FROM workout_templates WHERE id = ?", (tid,))
                         self._send_json({"deleted": True})
                         return
-                    if path.startswith("/api/workouts/sessions/"):
+                    elif path.startswith("/api/workouts/sessions/"):
                         sid = _parse_int_id(path)
                         conn.execute("DELETE FROM workout_sessions WHERE id = ?", (sid,))
                         self._send_json({"deleted": True})
                         return
+                if del_response is not None:
+                    if media_to_remove:
+                        _remove_custom_media_file(media_to_remove)
+                    self._send_json(del_response[0], del_response[1])
+                    return
                 self._send_json({"error": "Endpoint not found"}, 404)
             except ValueError as exc:
                 self._send_json({"error": str(exc)}, 400)

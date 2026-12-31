@@ -474,7 +474,13 @@ def guess_aisle(name: str, explicit_aisle: str | None = None) -> str:
     if any(re.search(r"\b" + re.escape(tok) + r"\b", low) for tok in ("eggplant", "aubergine", "butternut", "squash", "sweet potato")):
         return "Produce"
     if any(re.search(r"\b" + re.escape(tok) + r"\b", low) for tok in ("pepperoni", "salami", "prosciutto", "chorizo")):
-        return "Meat & Protein"
+        return "Meat & Seafood"
+    if any(re.search(r"\b" + re.escape(tok) + r"\b", low) for tok in ("egg noodle", "egg noodles")):
+        return "Pantry & Dry Goods"
+    if re.search(r"\bgarlic bread\b", low):
+        return "Bakery"
+    if any(re.search(r"\b" + re.escape(tok) + r"\b", low) for tok in ("cayenne pepper", "white pepper")):
+        return "Spices & Sauces"
     if any(re.search(r"\b" + re.escape(tok) + r"\b", low) for tok in ("popcorn", "chips", "crackers", "pretzels", "nuts", "almonds", "chocolate")):
         return "Drinks & Snacks"
     if any(
@@ -977,6 +983,15 @@ def suggest_progression(
         }
 
     if all_hit_top:
+        if increment_kg <= 0:
+            next_reps = rep_max + 1
+            load_str = f"{_format_qty(top_weight)} kg" if top_weight > 0 else "current load"
+            return {
+                "action": "add_reps",
+                "suggested_weight": top_weight,
+                "suggested_reps": next_reps,
+                "summary": f"Cleared {target_sets}×{rep_max} @ {load_str} — push to {next_reps} reps or set a weight increment in Exercise Editor.",
+            }
         next_weight = round((top_weight + increment_kg) / 0.5) * 0.5
         return {
             "action": "increase_weight",
