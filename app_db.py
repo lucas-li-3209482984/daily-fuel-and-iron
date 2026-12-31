@@ -52,10 +52,16 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
         ("load_mode", "TEXT NOT NULL DEFAULT 'barbell_20kg'"),
         ("is_unilateral", "INTEGER NOT NULL DEFAULT 0"),
         ("rom_landmarks_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ("custom_media", "TEXT NOT NULL DEFAULT ''"),
     ]
     for col, spec in ex_additions:
         if col not in ex_cols:
             conn.execute(f"ALTER TABLE exercises ADD COLUMN {col} {spec}")
+
+    rec_cols = {r["name"] for r in conn.execute("PRAGMA table_info(recipes)").fetchall()}
+    for col in ("kcal", "carbs_g", "fat_g"):
+        if col not in rec_cols:
+            conn.execute(f"ALTER TABLE recipes ADD COLUMN {col} INTEGER")
 
     mp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(meal_plan)").fetchall()}
     if "is_leftover" not in mp_cols:
@@ -84,6 +90,9 @@ def init_db(db_path: Path = DEFAULT_DB_PATH, seed_demo: bool = True) -> None:
                 cook_min INTEGER NOT NULL DEFAULT 20,
                 servings INTEGER NOT NULL DEFAULT 2,
                 protein_g INTEGER,
+                kcal INTEGER,
+                carbs_g INTEGER,
+                fat_g INTEGER,
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 ingredients_json TEXT NOT NULL DEFAULT '[]',
                 steps_json TEXT NOT NULL DEFAULT '[]',
@@ -155,7 +164,8 @@ def init_db(db_path: Path = DEFAULT_DB_PATH, seed_demo: bool = True) -> None:
                 metric_type TEXT NOT NULL DEFAULT 'weight_reps',
                 load_mode TEXT NOT NULL DEFAULT 'barbell_20kg',
                 is_unilateral INTEGER NOT NULL DEFAULT 0,
-                rom_landmarks_json TEXT NOT NULL DEFAULT '{}'
+                rom_landmarks_json TEXT NOT NULL DEFAULT '{}',
+                custom_media TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS workout_templates (
@@ -203,6 +213,7 @@ def init_db(db_path: Path = DEFAULT_DB_PATH, seed_demo: bool = True) -> None:
             "training_days": json.dumps([0, 1, 3, 4]),  # Mon, Tue, Thu, Fri
             "default_servings": "2",
             "hide_pantry_in_grocery": "true",
+            "show_macros": "false",
             "water_date": today_str,
             "water_glasses": "0",
             "posture_resets_today": "0",
@@ -217,10 +228,44 @@ def init_db(db_path: Path = DEFAULT_DB_PATH, seed_demo: bool = True) -> None:
             e_count = conn.execute("SELECT COUNT(*) FROM exercises").fetchone()[0]
             if r_count == 0:
                 _seed_recipes_and_pantry(conn)
+            _backfill_recipe_macros(conn)
             if e_count == 0:
                 _seed_workouts(conn)
             else:
                 _upgrade_existing_exercises(conn)
+
+
+SEED_RECIPE_MACROS: dict[str, tuple[int, int, int]] = {
+    "Honey Garlic Chicken Rice Bowl": (560, 56, 15),
+    "15-Min Tuna Avocado Rice Bowl": (520, 48, 19),
+    "Spicy Beef & Zucchini Stir-Fry": (540, 44, 20),
+    "Egg Fried Rice with Leftover Veggies": (490, 62, 16),
+    "Crispy Chicken Pesto Pasta": (680, 66, 23),
+    "Garlic Lemon Salmon & Roasted Potatoes": (590, 42, 27),
+    "Loaded Chicken Burrito Wraps": (620, 58, 22),
+    "Gochujang Tofu & Broccoli Bowls": (510, 64, 16),
+    "Creamy Garlic Mushroom Chicken": (530, 12, 33),
+    "15-Min Chilli Garlic Udon Noodles": (470, 74, 11),
+    "Steak, Chimichurri & Crispy Sweet Potato": (660, 44, 30),
+    "Slow-Simmered Beef & Tomato Ragù": (640, 68, 22),
+    "Greek Yogurt Chicken Tikka Bowls": (540, 52, 14),
+    "Shakshuka (Baked Eggs in Spiced Tomato)": (480, 42, 22),
+}
+
+
+def _backfill_recipe_macros(conn: sqlite3.Connection) -> None:
+    """Populate realistic macro estimates for seeded recipes where currently NULL."""
+    for title, (kcal, carbs_g, fat_g) in SEED_RECIPE_MACROS.items():
+        conn.execute(
+            """
+            UPDATE recipes
+            SET kcal = COALESCE(kcal, ?),
+                carbs_g = COALESCE(carbs_g, ?),
+                fat_g = COALESCE(fat_g, ?)
+            WHERE title = ? AND is_demo = 1 AND (kcal IS NULL OR carbs_g IS NULL OR fat_g IS NULL)
+            """,
+            (kcal, carbs_g, fat_g, title),
+        )
 
 
 def _seed_recipes_and_pantry(conn: sqlite3.Connection) -> None:
@@ -1895,21 +1940,25 @@ def _seed_workouts(conn: sqlite3.Connection) -> None:
 
 
 def serialize_recipe(row: sqlite3.Row) -> dict[str, Any]:
+    d = dict(row)
     return {
-        "id": row["id"],
-        "title": row["title"],
-        "description": row["description"] or "",
-        "effort": row["effort"],
-        "prep_min": row["prep_min"],
-        "cook_min": row["cook_min"],
-        "total_min": (row["prep_min"] or 0) + (row["cook_min"] or 0),
-        "servings": row["servings"],
-        "protein_g": row["protein_g"],
-        "tags": json.loads(row["tags_json"] or "[]"),
-        "ingredients": json.loads(row["ingredients_json"] or "[]"),
-        "steps": json.loads(row["steps_json"] or "[]"),
-        "notes": row["notes"] or "",
-        "is_demo": bool(row["is_demo"]),
+        "id": d["id"],
+        "title": d["title"],
+        "description": d.get("description") or "",
+        "effort": d["effort"],
+        "prep_min": d["prep_min"],
+        "cook_min": d["cook_min"],
+        "total_min": (d.get("prep_min") or 0) + (d.get("cook_min") or 0),
+        "servings": d["servings"],
+        "protein_g": d.get("protein_g"),
+        "kcal": d.get("kcal"),
+        "carbs_g": d.get("carbs_g"),
+        "fat_g": d.get("fat_g"),
+        "tags": json.loads(d.get("tags_json") or "[]"),
+        "ingredients": json.loads(d.get("ingredients_json") or "[]"),
+        "steps": json.loads(d.get("steps_json") or "[]"),
+        "notes": d.get("notes") or "",
+        "is_demo": bool(d.get("is_demo")),
     }
 
 
@@ -1980,6 +2029,7 @@ def serialize_exercise(row: sqlite3.Row) -> dict[str, Any]:
         "load_mode": d.get("load_mode") or "barbell_20kg",
         "is_unilateral": bool(d.get("is_unilateral")),
         "rom_landmarks": rom,
+        "custom_media": d.get("custom_media") or "",
     }
 
 
@@ -2017,6 +2067,7 @@ def serialize_template(row: sqlite3.Row, ex_by_id: dict[int, dict[str, Any]]) ->
                 "load_mode": ex.get("load_mode", "barbell_20kg"),
                 "is_unilateral": bool(ex.get("is_unilateral")),
                 "rom_landmarks": ex.get("rom_landmarks", {}),
+                "custom_media": ex.get("custom_media", ""),
             }
         )
     return {

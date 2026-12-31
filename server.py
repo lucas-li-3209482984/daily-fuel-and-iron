@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import mimetypes
+import re
+import secrets
 import sqlite3
 import sys
 import traceback
@@ -15,6 +19,17 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 BASE_DIR = Path(__file__).parent
 STATIC_DIR = BASE_DIR / "static"
+CUSTOM_MEDIA_DIR = STATIC_DIR / "img" / "custom"
+MAX_MEDIA_BYTES = 5 * 1024 * 1024  # 5 MB decoded
+MAX_JSON_BODY_BYTES = 10 * 1024 * 1024  # 10 MB safety cap (fits 5 MB base64)
+ALLOWED_MEDIA_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+ALLOWED_MEDIA_MIMES = {
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/png": "png",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
 sys.path.insert(0, str(BASE_DIR))
 
 from app_db import (
@@ -52,6 +67,51 @@ VALID_LOAD_MODES = (
 )
 
 
+def _parse_optional_macro(val: Any, allow_zero: bool = False) -> int | None:
+    if val in (None, ""):
+        return None
+    iv = int(val)
+    if allow_zero:
+        return iv if iv >= 0 else None
+    return iv if iv > 0 else None
+
+
+def _compute_day_macros(recipes_for_day: list[dict[str, Any]]) -> dict[str, int]:
+    totals = {"kcal": 0, "protein_g": 0, "carbs_g": 0, "fat_g": 0}
+    for rec in recipes_for_day:
+        if not rec:
+            continue
+        for k in totals:
+            v = rec.get(k)
+            if v is not None:
+                totals[k] += int(v)
+    return totals
+
+
+def _detect_image_magic(raw: bytes) -> str | None:
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _remove_custom_media_file(rel_path: str | None) -> None:
+    if not rel_path:
+        return
+    try:
+        candidate = (STATIC_DIR / rel_path.lstrip("/")).resolve()
+        custom_root = CUSTOM_MEDIA_DIR.resolve()
+        if candidate.is_relative_to(custom_root) and candidate.is_file():
+            candidate.unlink()
+    except OSError:
+        pass
+
+
 def _parse_int_id(path: str) -> int:
     raw = path.rsplit("/", 1)[-1]
     try:
@@ -73,6 +133,7 @@ def _get_settings(conn) -> dict[str, Any]:
         "training_days": json.loads(raw.get("training_days", "[0, 1, 3, 4]")),
         "default_servings": int(raw.get("default_servings", "2")),
         "hide_pantry_in_grocery": raw.get("hide_pantry_in_grocery", "true") == "true",
+        "show_macros": raw.get("show_macros", "false") == "true",
         "water_date": today_str,
         "water_glasses": water_glasses,
         "posture_resets_today": posture_resets,
@@ -401,7 +462,10 @@ def _build_dashboard(conn, week_start_str: str | None = None) -> dict[str, Any]:
     for i in range(7):
         d = ws + timedelta(days=i)
         d_str = d.isoformat()
-        dinner = next((p for p in plan_rows if p["plan_date"] == d_str and p["slot"] == "dinner"), None)
+        day_plans = [p for p in plan_rows if p["plan_date"] == d_str]
+        day_recipes = [recipes_by_id[p["recipe_id"]] for p in day_plans if p.get("recipe_id") in recipes_by_id]
+        day_macros = _compute_day_macros(day_recipes)
+        dinner = next((p for p in day_plans if p["slot"] == "dinner"), None)
         recipe = recipes_by_id.get(dinner["recipe_id"]) if dinner and dinner.get("recipe_id") else None
         days.append(
             {
@@ -411,6 +475,7 @@ def _build_dashboard(conn, week_start_str: str | None = None) -> dict[str, Any]:
                 "is_today": d == today,
                 "is_training_day": i in training_days,
                 "workout_done": d_str in workout_dates,
+                "day_macros": day_macros,
                 "dinner": {
                     "plan_id": dinner["id"],
                     "recipe_id": recipe["id"],
@@ -418,6 +483,9 @@ def _build_dashboard(conn, week_start_str: str | None = None) -> dict[str, Any]:
                     "effort": recipe["effort"],
                     "total_min": recipe["total_min"],
                     "protein_g": recipe["protein_g"],
+                    "kcal": recipe.get("kcal"),
+                    "carbs_g": recipe.get("carbs_g"),
+                    "fat_g": recipe.get("fat_g"),
                     "servings": dinner["servings"],
                     "cooked": bool(dinner["cooked"]),
                     "is_leftover": bool(dinner.get("is_leftover")),
@@ -429,10 +497,14 @@ def _build_dashboard(conn, week_start_str: str | None = None) -> dict[str, Any]:
 
     today_plan = next((d for d in days if d["is_today"]), None)
     if today_plan is None:
-        raw_today = conn.execute(
-            "SELECT * FROM meal_plan WHERE plan_date = ? AND slot = 'dinner'",
+        raw_today_all = conn.execute(
+            "SELECT * FROM meal_plan WHERE plan_date = ?",
             (today.isoformat(),),
-        ).fetchone()
+        ).fetchall()
+        today_macros = _compute_day_macros(
+            [recipes_by_id[r["recipe_id"]] for r in raw_today_all if r["recipe_id"] in recipes_by_id]
+        )
+        raw_today = next((r for r in raw_today_all if r["slot"] == "dinner"), None)
         if raw_today and raw_today["recipe_id"] in recipes_by_id:
             rec = recipes_by_id[raw_today["recipe_id"]]
             today_dinner = {
@@ -442,6 +514,9 @@ def _build_dashboard(conn, week_start_str: str | None = None) -> dict[str, Any]:
                 "effort": rec["effort"],
                 "total_min": rec["total_min"],
                 "protein_g": rec["protein_g"],
+                "kcal": rec.get("kcal"),
+                "carbs_g": rec.get("carbs_g"),
+                "fat_g": rec.get("fat_g"),
                 "servings": raw_today["servings"],
                 "cooked": bool(raw_today["cooked"]),
                 "is_leftover": bool(raw_today["is_leftover"]),
@@ -450,6 +525,7 @@ def _build_dashboard(conn, week_start_str: str | None = None) -> dict[str, Any]:
             today_dinner = None
     else:
         today_dinner = today_plan["dinner"]
+        today_macros = today_plan["day_macros"]
 
     return {
         "today": today.isoformat(),
@@ -457,6 +533,7 @@ def _build_dashboard(conn, week_start_str: str | None = None) -> dict[str, Any]:
         "week_end": we.isoformat(),
         "settings": settings,
         "days": days,
+        "day_macros": today_macros,
         "today_dinner": today_dinner,
         "today_is_training_day": today.weekday() in training_days,
         "today_workout_done": today.isoformat() in workout_dates,
@@ -488,6 +565,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
                 return {}
+            if length > MAX_JSON_BODY_BYTES:
+                raise ValueError("Request body exceeds maximum allowed size")
             body = self.rfile.read(length).decode("utf-8")
             if not body.strip():
                 return {}
@@ -510,6 +589,8 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                     self._send_json({"error": "Not found"}, 404)
                     return
             mime, _ = mimetypes.guess_type(str(target))
+            if not mime and target.suffix.lower() == ".webp":
+                mime = "image/webp"
             data = target.read_bytes()
             self.send_response(200)
             self.send_header(
@@ -575,6 +656,120 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                         self._send_json({"items": rows})
                         return
 
+                    if path.startswith("/api/plan/") and path.endswith("/mark-cooked"):
+                        m = re.fullmatch(r"/api/plan/(\d+)/mark-cooked", path)
+                        if not m:
+                            self._send_json({"error": "Invalid plan ID"}, 400)
+                            return
+                        pid = int(m.group(1))
+                        existing = conn.execute("SELECT * FROM meal_plan WHERE id = ?", (pid,)).fetchone()
+                        if not existing:
+                            self._send_json({"error": "Plan entry not found"}, 404)
+                            return
+                        cooked = bool(body.get("cooked", True))
+                        used_out = body.get("used_out_of_stock") or []
+                        if not isinstance(used_out, list):
+                            raise ValueError("used_out_of_stock must be a list of ingredient names")
+                        conn.execute("UPDATE meal_plan SET cooked = ? WHERE id = ?", (1 if cooked else 0, pid))
+                        marked_out: list[str] = []
+                        if cooked:
+                            for raw_name in used_out:
+                                name = str(raw_name).strip()
+                                if not name:
+                                    continue
+                                norm = normalize_name(name)
+                                if not norm:
+                                    continue
+                                aisle = guess_aisle(name)
+                                conn.execute(
+                                    """
+                                    INSERT INTO pantry_items (name, norm_name, aisle, in_stock, is_staple, updated_at)
+                                    VALUES (?, ?, ?, 0, 0, datetime('now'))
+                                    ON CONFLICT(norm_name) DO UPDATE SET
+                                        in_stock = 0,
+                                        updated_at = datetime('now')
+                                    """,
+                                    (name, norm, aisle),
+                                )
+                                marked_out.append(name)
+                        self._send_json(
+                            {
+                                "ok": True,
+                                "id": pid,
+                                "cooked": cooked,
+                                "marked_out_of_stock": marked_out,
+                            }
+                        )
+                        return
+
+                    if path.startswith("/api/exercises/") and path.endswith("/media"):
+                        m = re.fullmatch(r"/api/exercises/(\d+)/media", path)
+                        if not m:
+                            self._send_json({"error": "Invalid exercise ID"}, 400)
+                            return
+                        eid = int(m.group(1))
+                        ex_row = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
+                        if not ex_row:
+                            self._send_json({"error": "Exercise not found"}, 404)
+                            return
+                        filename = str(body.get("filename") or "").strip()
+                        data_url = str(body.get("data_url") or "").strip()
+                        ext = Path(filename).suffix.lower()
+                        if ext not in ALLOWED_MEDIA_EXTS:
+                            self._send_json(
+                                {"error": f"Unsupported image extension '{ext or '(none)'}'. Allowed: .jpg, .jpeg, .png, .webp, .gif"},
+                                400,
+                            )
+                            return
+                        if not data_url.startswith("data:") or ";base64," not in data_url:
+                            self._send_json({"error": "Invalid data_url: expected base64 data URI"}, 400)
+                            return
+                        header, b64_part = data_url.split(";base64,", 1)
+                        mime = header[5:].split(";", 1)[0].strip().lower()
+                        if mime not in ALLOWED_MEDIA_MIMES:
+                            self._send_json({"error": f"Unsupported MIME type '{mime}'"}, 400)
+                            return
+                        b64_compact = "".join(b64_part.split())
+                        # Quick upper-bound check before allocating full decoded buffer
+                        if len(b64_compact) > ((MAX_MEDIA_BYTES * 4) // 3) + 16:
+                            self._send_json({"error": "Image exceeds maximum allowed size of 5 MB"}, 400)
+                            return
+                        try:
+                            raw_bytes = base64.b64decode(b64_compact, validate=True)
+                        except (binascii.Error, ValueError):
+                            self._send_json({"error": "Invalid base64 image payload"}, 400)
+                            return
+                        if not raw_bytes:
+                            self._send_json({"error": "Uploaded image is empty"}, 400)
+                            return
+                        if len(raw_bytes) > MAX_MEDIA_BYTES:
+                            self._send_json({"error": "Image exceeds maximum allowed size of 5 MB"}, 400)
+                            return
+                        detected = _detect_image_magic(raw_bytes)
+                        expected_kind = "jpg" if ext in (".jpg", ".jpeg") else ext.lstrip(".")
+                        if not detected or detected != expected_kind or ALLOWED_MEDIA_MIMES[mime] != detected:
+                            self._send_json(
+                                {"error": "File contents do not match a valid image matching the file extension"},
+                                400,
+                            )
+                            return
+                        CUSTOM_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+                        saved_ext = ".jpg" if ext == ".jpeg" else ext
+                        saved_name = f"ex-{eid}-{secrets.token_hex(4)}{saved_ext}"
+                        target = (CUSTOM_MEDIA_DIR / saved_name).resolve()
+                        target.write_bytes(raw_bytes)
+                        prev_media = dict(ex_row).get("custom_media") or ""
+                        if prev_media:
+                            _remove_custom_media_file(prev_media)
+                        rel_path = f"img/custom/{saved_name}"
+                        conn.execute("UPDATE exercises SET custom_media = ? WHERE id = ?", (rel_path, eid))
+                        updated = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
+                        self._send_json(
+                            {"ok": True, "custom_media": rel_path, "exercise": serialize_exercise(updated)},
+                            201,
+                        )
+                        return
+
                     if path == "/api/plan":
                         ws_str = qs.get("week_start", [None])[0] or current_week_start().isoformat()
                         ws = date.fromisoformat(ws_str)
@@ -589,8 +784,11 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                         r_rows = conn.execute("SELECT * FROM recipes").fetchall()
                         recipes_by_id = {r["id"]: serialize_recipe(r) for r in r_rows}
                         enriched = []
+                        by_day: dict[str, list[dict[str, Any]]] = {}
                         for row in rows:
                             rec = recipes_by_id.get(row["recipe_id"])
+                            if rec:
+                                by_day.setdefault(row["plan_date"], []).append(rec)
                             enriched.append(
                                 {
                                     **row,
@@ -599,7 +797,15 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                                     "recipe": rec,
                                 }
                             )
-                        self._send_json({"week_start": ws.isoformat(), "week_end": we.isoformat(), "entries": enriched})
+                        day_macros = {d: _compute_day_macros(recs) for d, recs in by_day.items()}
+                        self._send_json(
+                            {
+                                "week_start": ws.isoformat(),
+                                "week_end": we.isoformat(),
+                                "entries": enriched,
+                                "day_macros": day_macros,
+                            }
+                        )
                         return
 
                     if path == "/api/grocery":
@@ -810,12 +1016,14 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                         effort = body.get("effort", "normal")
                         if effort not in ("lazy", "normal", "weekend"):
                             effort = "normal"
-                        prot_raw = body.get("protein_g")
-                        protein_g = int(prot_raw) if prot_raw not in (None, "", 0) and int(prot_raw) > 0 else None
+                        protein_g = _parse_optional_macro(body.get("protein_g"), allow_zero=False)
+                        kcal = _parse_optional_macro(body.get("kcal"), allow_zero=False)
+                        carbs_g = _parse_optional_macro(body.get("carbs_g"), allow_zero=True)
+                        fat_g = _parse_optional_macro(body.get("fat_g"), allow_zero=True)
                         cur = conn.execute(
                             """
-                            INSERT INTO recipes (title, description, effort, prep_min, cook_min, servings, protein_g, tags_json, ingredients_json, steps_json, notes, is_demo)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                            INSERT INTO recipes (title, description, effort, prep_min, cook_min, servings, protein_g, kcal, carbs_g, fat_g, tags_json, ingredients_json, steps_json, notes, is_demo)
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
                             """,
                             (
                                 title,
@@ -825,6 +1033,9 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                                 max(0, int(body.get("cook_min") or 0)),
                                 max(1, int(body.get("servings") or 2)),
                                 protein_g,
+                                kcal,
+                                carbs_g,
+                                fat_g,
                                 json.dumps(tags),
                                 json.dumps(ings),
                                 json.dumps(steps),
@@ -879,6 +1090,120 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                         )
                         row = conn.execute("SELECT * FROM pantry_items WHERE norm_name = ?", (norm,)).fetchone()
                         self._send_json({"item": dict(row)}, 201)
+                        return
+
+                    if path.startswith("/api/plan/") and path.endswith("/mark-cooked"):
+                        m = re.fullmatch(r"/api/plan/(\d+)/mark-cooked", path)
+                        if not m:
+                            self._send_json({"error": "Invalid plan ID"}, 400)
+                            return
+                        pid = int(m.group(1))
+                        existing = conn.execute("SELECT * FROM meal_plan WHERE id = ?", (pid,)).fetchone()
+                        if not existing:
+                            self._send_json({"error": "Plan entry not found"}, 404)
+                            return
+                        cooked = bool(body.get("cooked", True))
+                        used_out = body.get("used_out_of_stock") or []
+                        if not isinstance(used_out, list):
+                            raise ValueError("used_out_of_stock must be a list of ingredient names")
+                        conn.execute("UPDATE meal_plan SET cooked = ? WHERE id = ?", (1 if cooked else 0, pid))
+                        marked_out: list[str] = []
+                        if cooked:
+                            for raw_name in used_out:
+                                name = str(raw_name).strip()
+                                if not name:
+                                    continue
+                                norm = normalize_name(name)
+                                if not norm:
+                                    continue
+                                aisle = guess_aisle(name)
+                                conn.execute(
+                                    """
+                                    INSERT INTO pantry_items (name, norm_name, aisle, in_stock, is_staple, updated_at)
+                                    VALUES (?, ?, ?, 0, 0, datetime('now'))
+                                    ON CONFLICT(norm_name) DO UPDATE SET
+                                        in_stock = 0,
+                                        updated_at = datetime('now')
+                                    """,
+                                    (name, norm, aisle),
+                                )
+                                marked_out.append(name)
+                        self._send_json(
+                            {
+                                "ok": True,
+                                "id": pid,
+                                "cooked": cooked,
+                                "marked_out_of_stock": marked_out,
+                            }
+                        )
+                        return
+
+                    if path.startswith("/api/exercises/") and path.endswith("/media"):
+                        m = re.fullmatch(r"/api/exercises/(\d+)/media", path)
+                        if not m:
+                            self._send_json({"error": "Invalid exercise ID"}, 400)
+                            return
+                        eid = int(m.group(1))
+                        ex_row = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
+                        if not ex_row:
+                            self._send_json({"error": "Exercise not found"}, 404)
+                            return
+                        filename = str(body.get("filename") or "").strip()
+                        data_url = str(body.get("data_url") or "").strip()
+                        ext = Path(filename).suffix.lower()
+                        if ext not in ALLOWED_MEDIA_EXTS:
+                            self._send_json(
+                                {"error": f"Unsupported image extension '{ext or '(none)'}'. Allowed: .jpg, .jpeg, .png, .webp, .gif"},
+                                400,
+                            )
+                            return
+                        if not data_url.startswith("data:") or ";base64," not in data_url:
+                            self._send_json({"error": "Invalid data_url: expected base64 data URI"}, 400)
+                            return
+                        header, b64_part = data_url.split(";base64,", 1)
+                        mime = header[5:].split(";", 1)[0].strip().lower()
+                        if mime not in ALLOWED_MEDIA_MIMES:
+                            self._send_json({"error": f"Unsupported MIME type '{mime}'"}, 400)
+                            return
+                        b64_compact = "".join(b64_part.split())
+                        # Quick upper-bound check before allocating full decoded buffer
+                        if len(b64_compact) > ((MAX_MEDIA_BYTES * 4) // 3) + 16:
+                            self._send_json({"error": "Image exceeds maximum allowed size of 5 MB"}, 400)
+                            return
+                        try:
+                            raw_bytes = base64.b64decode(b64_compact, validate=True)
+                        except (binascii.Error, ValueError):
+                            self._send_json({"error": "Invalid base64 image payload"}, 400)
+                            return
+                        if not raw_bytes:
+                            self._send_json({"error": "Uploaded image is empty"}, 400)
+                            return
+                        if len(raw_bytes) > MAX_MEDIA_BYTES:
+                            self._send_json({"error": "Image exceeds maximum allowed size of 5 MB"}, 400)
+                            return
+                        detected = _detect_image_magic(raw_bytes)
+                        expected_kind = "jpg" if ext in (".jpg", ".jpeg") else ext.lstrip(".")
+                        if not detected or detected != expected_kind or ALLOWED_MEDIA_MIMES[mime] != detected:
+                            self._send_json(
+                                {"error": "File contents do not match a valid image matching the file extension"},
+                                400,
+                            )
+                            return
+                        CUSTOM_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+                        saved_ext = ".jpg" if ext == ".jpeg" else ext
+                        saved_name = f"ex-{eid}-{secrets.token_hex(4)}{saved_ext}"
+                        target = (CUSTOM_MEDIA_DIR / saved_name).resolve()
+                        target.write_bytes(raw_bytes)
+                        prev_media = dict(ex_row).get("custom_media") or ""
+                        if prev_media:
+                            _remove_custom_media_file(prev_media)
+                        rel_path = f"img/custom/{saved_name}"
+                        conn.execute("UPDATE exercises SET custom_media = ? WHERE id = ?", (rel_path, eid))
+                        updated = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
+                        self._send_json(
+                            {"ok": True, "custom_media": rel_path, "exercise": serialize_exercise(updated)},
+                            201,
+                        )
                         return
 
                     if path == "/api/plan":
@@ -1174,6 +1499,7 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                             "training_days",
                             "default_servings",
                             "hide_pantry_in_grocery",
+                            "show_macros",
                             "water_glasses",
                             "posture_resets_today",
                         }
@@ -1223,21 +1549,34 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                         effort = body.get("effort", existing["effort"])
                         if effort not in ("lazy", "normal", "weekend"):
                             effort = existing["effort"]
-                        if "protein_g" in body:
-                            raw_p = body["protein_g"]
-                            if raw_p in (None, ""):
-                                protein_g = None
-                            else:
-                                pv = int(raw_p)
-                                protein_g = pv if pv > 0 else None
-                        else:
-                            protein_g = existing["protein_g"]
+                        existing_d = dict(existing)
+                        protein_g = (
+                            _parse_optional_macro(body["protein_g"], allow_zero=False)
+                            if "protein_g" in body
+                            else existing_d.get("protein_g")
+                        )
+                        kcal = (
+                            _parse_optional_macro(body["kcal"], allow_zero=False)
+                            if "kcal" in body
+                            else existing_d.get("kcal")
+                        )
+                        carbs_g = (
+                            _parse_optional_macro(body["carbs_g"], allow_zero=True)
+                            if "carbs_g" in body
+                            else existing_d.get("carbs_g")
+                        )
+                        fat_g = (
+                            _parse_optional_macro(body["fat_g"], allow_zero=True)
+                            if "fat_g" in body
+                            else existing_d.get("fat_g")
+                        )
 
                         conn.execute(
                             """
                             UPDATE recipes
                             SET title = ?, description = ?, effort = ?, prep_min = ?, cook_min = ?,
-                                servings = ?, protein_g = ?, tags_json = ?, ingredients_json = ?, steps_json = ?, notes = ?, is_demo = 0
+                                servings = ?, protein_g = ?, kcal = ?, carbs_g = ?, fat_g = ?,
+                                tags_json = ?, ingredients_json = ?, steps_json = ?, notes = ?, is_demo = 0
                             WHERE id = ?
                             """,
                             (
@@ -1248,6 +1587,9 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                                 max(0, int(body.get("cook_min", existing["cook_min"]))),
                                 max(1, int(body.get("servings", existing["servings"]))),
                                 protein_g,
+                                kcal,
+                                carbs_g,
+                                fat_g,
                                 json.dumps(tags),
                                 json.dumps(ings),
                                 json.dumps(steps),
@@ -1478,12 +1820,36 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                         conn.execute("DELETE FROM grocery_checks WHERE item_key LIKE ?", (f"%manual:{mid}",))
                         self._send_json({"deleted": True})
                         return
+                    if path.startswith("/api/exercises/") and path.endswith("/media"):
+                        m = re.fullmatch(r"/api/exercises/(\d+)/media", path)
+                        if not m:
+                            self._send_json({"error": "Invalid exercise ID"}, 400)
+                            return
+                        eid = int(m.group(1))
+                        ex_row = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
+                        if not ex_row:
+                            self._send_json({"error": "Exercise not found"}, 404)
+                            return
+                        prev_media = dict(ex_row).get("custom_media") or ""
+                        if prev_media:
+                            _remove_custom_media_file(prev_media)
+                        conn.execute("UPDATE exercises SET custom_media = '' WHERE id = ?", (eid,))
+                        updated = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
+                        self._send_json({"ok": True, "deleted": True, "exercise": serialize_exercise(updated)})
+                        return
                     if path.startswith("/api/exercises/"):
                         eid = _parse_int_id(path)
+                        ex_row = conn.execute("SELECT * FROM exercises WHERE id = ?", (eid,)).fetchone()
+                        if not ex_row:
+                            self._send_json({"error": "Exercise not found"}, 404)
+                            return
+                        prev_media = dict(ex_row).get("custom_media") or ""
                         cur = conn.execute("DELETE FROM exercises WHERE id = ?", (eid,))
                         if cur.rowcount == 0:
                             self._send_json({"error": "Exercise not found"}, 404)
                             return
+                        if prev_media:
+                            _remove_custom_media_file(prev_media)
                         self._send_json({"deleted": True})
                         return
                     if path.startswith("/api/workouts/templates/"):

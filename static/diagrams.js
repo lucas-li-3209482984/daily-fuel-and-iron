@@ -177,24 +177,18 @@
     `;
   }
 
-  /* ================= 2. REAL 2-FRAME HUMAN DEMO & TEMPO ANIMATOR ================= */
+  /* ================= 2. REAL 2-FRAME HUMAN DEMO, CUSTOM MEDIA & TEMPO ANIMATOR ================= */
   function renderRealDemoHTML(ex) {
-    if (!ex || !ex.demo_slug) return "";
-    const slug = esc(ex.demo_slug);
+    if (!ex) return "";
+    const customMedia = String(ex.custom_media || "").trim();
+    const slug = ex.demo_slug ? esc(ex.demo_slug) : "";
+    if (!customMedia && !slug) return "";
+
     const id = `demoAnim-${++demoUid}`;
     const name = esc(ex.name || "Exercise");
     const tempo = esc(ex.tempo || "2-0-1-0");
-    return `
-      <div class="demo-card" id="${id}" data-demo-card="1" data-slug="${slug}" data-tempo="${tempo}">
-        <div class="row-between mb-12" style="margin-bottom:10px;">
-          <div>
-            <div class="diagram-title" style="margin:0;">Real Human Demonstration (Start &amp; Peak)</div>
-          </div>
-          <div class="row" style="gap:6px;">
-            <span class="badge">Tempo: ${tempo}</span>
-            <button type="button" class="chip-btn active" data-demo-toggle="${id}">▶ Animate Tempo</button>
-          </div>
-        </div>
+
+    const stdInner = slug ? `
         <div class="demo-frames-grid" data-demo-static="${id}">
           <figure class="demo-frame">
             <figcaption class="demo-cap">1. Setup / Start</figcaption>
@@ -216,6 +210,43 @@
             <div class="demo-phase-pill" data-phase-pill="${id}">1 · Setup / Stretch</div>
           </div>
         </div>
+    ` : "";
+
+    if (customMedia) {
+      const customSrc = esc(customMedia);
+      return `
+      <div class="demo-card" id="${id}" data-demo-card="1" data-slug="${slug}" data-tempo="${tempo}">
+        <div class="row-between mb-12" style="margin-bottom:10px;">
+          <div class="row" style="gap:8px;flex-wrap:wrap;">
+            <div class="diagram-title" style="margin:0;">Form Reference</div>
+            <span class="badge custom-media-badge">Custom Media</span>
+          </div>
+          <div class="row" style="gap:6px;flex-wrap:wrap;">
+            <span class="badge">Tempo: ${tempo}</span>
+            ${slug ? `<button type="button" class="chip-btn" data-media-toggle="${id}">Show Standard Start / Peak</button>` : ""}
+            ${slug ? `<button type="button" class="chip-btn active hidden" data-demo-toggle="${id}">▶ Animate Tempo</button>` : ""}
+          </div>
+        </div>
+        <div class="custom-media-stage" data-custom-view="${id}">
+          <img src="${customSrc}" alt="${name} custom form media" loading="lazy" />
+        </div>
+        ${slug ? `<div class="hidden" data-std-view="${id}">${stdInner}</div>` : ""}
+      </div>
+    `;
+    }
+
+    return `
+      <div class="demo-card" id="${id}" data-demo-card="1" data-slug="${slug}" data-tempo="${tempo}">
+        <div class="row-between mb-12" style="margin-bottom:10px;">
+          <div>
+            <div class="diagram-title" style="margin:0;">Real Human Demonstration (Start &amp; Peak)</div>
+          </div>
+          <div class="row" style="gap:6px;">
+            <span class="badge">Tempo: ${tempo}</span>
+            <button type="button" class="chip-btn active" data-demo-toggle="${id}">▶ Animate Tempo</button>
+          </div>
+        </div>
+        ${stdInner}
       </div>
     `;
   }
@@ -240,6 +271,8 @@
 
   function wireDemoAnimators(rootEl) {
     if (!rootEl) return;
+    const stopById = {};
+
     rootEl.querySelectorAll("[data-demo-toggle]").forEach((btn) => {
       let running = false;
       let timerId = null;
@@ -266,6 +299,7 @@
         playerEl.classList.add("hidden");
         btn.textContent = "▶ Animate Tempo";
       };
+      stopById[id] = stop;
 
       const stepMs = Math.round((startMs + peakMs) / 2);
       btn.onclick = () => {
@@ -296,6 +330,24 @@
           paint();
         }, stepMs);
         activeDemoTimers.add(timerId);
+      };
+    });
+
+    rootEl.querySelectorAll("[data-media-toggle]").forEach((btn) => {
+      const id = btn.dataset.mediaToggle;
+      const customView = rootEl.querySelector(`[data-custom-view="${id}"]`);
+      const stdView = rootEl.querySelector(`[data-std-view="${id}"]`);
+      const animBtn = rootEl.querySelector(`[data-demo-toggle="${id}"]`);
+      if (!customView || !stdView) return;
+      let showingStd = false;
+      btn.onclick = () => {
+        showingStd = !showingStd;
+        if (!showingStd && stopById[id]) stopById[id]();
+        customView.classList.toggle("hidden", showingStd);
+        stdView.classList.toggle("hidden", !showingStd);
+        if (animBtn) animBtn.classList.toggle("hidden", !showingStd);
+        btn.textContent = showingStd ? "Show Custom Media" : "Show Standard Start / Peak";
+        btn.classList.toggle("active", showingStd);
       };
     });
   }

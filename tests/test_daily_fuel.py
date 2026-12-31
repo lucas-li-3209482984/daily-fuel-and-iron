@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import sqlite3
 import sys
@@ -635,6 +636,288 @@ class TestLogicAndDB(unittest.TestCase):
                 self.assertIn("renderMuscleMapSVG", js_diag)
                 self.assertIn("renderRealDemoHTML", js_diag)
             finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_v2_macros_migration_and_day_macros(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "v2_macros.db"
+            # Legacy schema without kcal/carbs_g/fat_g or custom_media
+            with get_conn(db) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE recipes (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        title TEXT NOT NULL,
+                        description TEXT DEFAULT '',
+                        effort TEXT NOT NULL DEFAULT 'normal',
+                        prep_min INTEGER NOT NULL DEFAULT 10,
+                        cook_min INTEGER NOT NULL DEFAULT 20,
+                        servings INTEGER NOT NULL DEFAULT 2,
+                        protein_g INTEGER,
+                        tags_json TEXT NOT NULL DEFAULT '[]',
+                        ingredients_json TEXT NOT NULL DEFAULT '[]',
+                        steps_json TEXT NOT NULL DEFAULT '[]',
+                        notes TEXT DEFAULT '',
+                        is_demo INTEGER NOT NULL DEFAULT 1,
+                        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                    );
+                    CREATE TABLE exercises (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name TEXT NOT NULL UNIQUE,
+                        muscle_group TEXT NOT NULL,
+                        equipment TEXT DEFAULT 'Barbell',
+                        is_bodyweight INTEGER NOT NULL DEFAULT 0,
+                        increment_kg REAL NOT NULL DEFAULT 2.5,
+                        notes TEXT DEFAULT ''
+                    );
+                    CREATE TABLE meal_plan (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        plan_date TEXT NOT NULL,
+                        slot TEXT NOT NULL DEFAULT 'dinner',
+                        recipe_id INTEGER,
+                        servings INTEGER NOT NULL DEFAULT 2,
+                        note TEXT DEFAULT '',
+                        cooked INTEGER NOT NULL DEFAULT 0,
+                        UNIQUE(plan_date, slot)
+                    );
+                    CREATE TABLE grocery_checks (item_key TEXT PRIMARY KEY, checked_at TEXT NOT NULL DEFAULT (datetime('now')));
+                    INSERT INTO recipes (title, protein_g, is_demo) VALUES ('Honey Garlic Chicken Rice Bowl', 46, 1);
+                    INSERT INTO exercises (name, muscle_group) VALUES ('User Custom Lift', 'Legs');
+                    """
+                )
+            init_db(db, seed_demo=True)
+
+            # Verify migrated columns and backfill
+            with get_conn(db) as conn:
+                rec = serialize_recipe(conn.execute("SELECT * FROM recipes WHERE title = 'Honey Garlic Chicken Rice Bowl'").fetchone())
+                self.assertEqual(rec["kcal"], 560)
+                self.assertEqual(rec["carbs_g"], 56)
+                self.assertEqual(rec["fat_g"], 15)
+                ex = serialize_exercise(conn.execute("SELECT * FROM exercises WHERE name = 'User Custom Lift'").fetchone())
+                self.assertEqual(ex["custom_media"], "")
+
+            # Fresh seeded DB: all 14 seeded recipes have sensible macros & show_macros defaults false
+            db2 = Path(tmp) / "v2_fresh.db"
+            init_db(db2, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db2))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                code, settings = _http_json(f"{base}/api/settings")
+                self.assertEqual(code, 200)
+                self.assertFalse(settings["show_macros"])
+
+                code, recs = _http_json(f"{base}/api/recipes")
+                self.assertEqual(code, 200)
+                self.assertEqual(len(recs["recipes"]), 14)
+                for r in recs["recipes"]:
+                    self.assertIsNotNone(r["kcal"], f"Missing kcal on {r['title']}")
+                    self.assertIsNotNone(r["carbs_g"], f"Missing carbs_g on {r['title']}")
+                    self.assertIsNotNone(r["fat_g"], f"Missing fat_g on {r['title']}")
+
+                # Toggle show_macros on
+                code, s_upd = _http_json(f"{base}/api/settings", method="PUT", payload={"show_macros": True})
+                self.assertEqual(code, 200)
+                self.assertTrue(s_upd["show_macros"])
+
+                # Create & edit recipe macros, including clearing to null
+                code, created = _http_json(
+                    f"{base}/api/recipes",
+                    method="POST",
+                    payload={"title": "Macro Test Bowl", "kcal": 610, "protein_g": 45, "carbs_g": 55, "fat_g": 20},
+                )
+                self.assertEqual(code, 201)
+                rid = created["recipe"]["id"]
+                self.assertEqual(created["recipe"]["kcal"], 610)
+                self.assertEqual(created["recipe"]["carbs_g"], 55)
+                self.assertEqual(created["recipe"]["fat_g"], 20)
+
+                code, cleared = _http_json(
+                    f"{base}/api/recipes/{rid}",
+                    method="PUT",
+                    payload={"kcal": None, "carbs_g": None, "fat_g": None},
+                )
+                self.assertEqual(code, 200)
+                self.assertIsNone(cleared["recipe"]["kcal"])
+                self.assertIsNone(cleared["recipe"]["carbs_g"])
+                self.assertIsNone(cleared["recipe"]["fat_g"])
+
+                # Plan and check day_macros on /api/dashboard and /api/plan
+                code, dash = _http_json(f"{base}/api/dashboard")
+                self.assertEqual(code, 200)
+                self.assertIn("day_macros", dash)
+                self.assertIn("kcal", dash["day_macros"])
+                ws = dash["week_start"]
+                code, plan = _http_json(f"{base}/api/plan?week_start={ws}")
+                self.assertEqual(code, 200)
+                self.assertIn("day_macros", plan)
+                self.assertTrue(plan["day_macros"])
+                first_day_m = next(iter(plan["day_macros"].values()))
+                self.assertGreater(first_day_m["kcal"], 0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_v2_mark_cooked_pantry_decay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "v2_cooked.db"
+            init_db(db, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Ensure "Garlic" starts in_stock = 1 and "Chicken thigh" is not yet in pantry
+                _, pantry_before = _http_json(f"{base}/api/pantry")
+                garlic = next(p for p in pantry_before["items"] if p["norm_name"] == "garlic")
+                self.assertEqual(garlic["in_stock"], 1)
+
+                _, dash = _http_json(f"{base}/api/dashboard")
+                ws = dash["week_start"]
+                _, plan = _http_json(f"{base}/api/plan?week_start={ws}")
+                pid = plan["entries"][0]["id"]
+
+                code, res = _http_json(
+                    f"{base}/api/plan/{pid}/mark-cooked",
+                    method="POST",
+                    payload={"cooked": True, "used_out_of_stock": ["Garlic", "Chicken thigh"]},
+                )
+                self.assertEqual(code, 200)
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["cooked"])
+                self.assertEqual(res["marked_out_of_stock"], ["Garlic", "Chicken thigh"])
+
+                # Verify meal_plan.cooked = 1
+                _, plan_after = _http_json(f"{base}/api/plan?week_start={ws}")
+                entry = next(e for e in plan_after["entries"] if e["id"] == pid)
+                self.assertTrue(entry["cooked"])
+
+                # Verify Garlic updated to in_stock = 0 and Chicken thigh inserted with is_staple = 0, in_stock = 0
+                _, pantry_after = _http_json(f"{base}/api/pantry")
+                by_norm = {p["norm_name"]: p for p in pantry_after["items"]}
+                self.assertEqual(by_norm["garlic"]["in_stock"], 0)
+                self.assertIn("chicken thigh", by_norm)
+                self.assertEqual(by_norm["chicken thigh"]["in_stock"], 0)
+                self.assertEqual(by_norm["chicken thigh"]["is_staple"], 0)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+    def test_v2_custom_exercise_media_upload_and_delete(self):
+        # Minimal valid 1x1 PNG and 1x1 GIF bytes
+        png_bytes = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        )
+        gif_bytes = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\xff\xff\x00\x00\x00!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;"
+        custom_dir = ROOT / "static" / "img" / "custom"
+        created_files: list[Path] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "v2_media.db"
+            init_db(db, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                _, ex_list = _http_json(f"{base}/api/exercises")
+                ex_id = ex_list["exercises"][0]["id"]
+
+                # Reject invalid extension
+                code, _ = _http_json(
+                    f"{base}/api/exercises/{ex_id}/media",
+                    method="POST",
+                    payload={
+                        "filename": "notes.txt",
+                        "data_url": "data:text/plain;base64," + base64.b64encode(b"hello").decode(),
+                    },
+                )
+                self.assertEqual(code, 400)
+
+                # Reject fake magic bytes (.png extension with text payload)
+                code, _ = _http_json(
+                    f"{base}/api/exercises/{ex_id}/media",
+                    method="POST",
+                    payload={
+                        "filename": "fake.png",
+                        "data_url": "data:image/png;base64," + base64.b64encode(b"NOT_A_REAL_PNG").decode(),
+                    },
+                )
+                self.assertEqual(code, 400)
+
+                # Reject oversized payload (> 5 MB decoded)
+                oversized = b"\x89PNG\r\n\x1a\n" + (b"\x00" * (5 * 1024 * 1024 + 64))
+                code, _ = _http_json(
+                    f"{base}/api/exercises/{ex_id}/media",
+                    method="POST",
+                    payload={
+                        "filename": "huge.png",
+                        "data_url": "data:image/png;base64," + base64.b64encode(oversized).decode(),
+                    },
+                )
+                self.assertEqual(code, 400)
+
+                # Valid PNG upload (with path traversal in filename safely stripped)
+                code, up_png = _http_json(
+                    f"{base}/api/exercises/{ex_id}/media",
+                    method="POST",
+                    payload={
+                        "filename": "../../evil_lift.png",
+                        "data_url": "data:image/png;base64," + base64.b64encode(png_bytes).decode(),
+                    },
+                )
+                self.assertEqual(code, 201)
+                png_rel = up_png["custom_media"]
+                self.assertTrue(png_rel.startswith(f"img/custom/ex-{ex_id}-"))
+                self.assertTrue(png_rel.endswith(".png"))
+                self.assertNotIn("..", png_rel)
+                png_path = ROOT / "static" / png_rel
+                created_files.append(png_path)
+                self.assertTrue(png_path.is_file())
+
+                # Served via static route
+                served = urllib.request.urlopen(f"{base}/{png_rel}").read()
+                self.assertEqual(served, png_bytes)
+
+                # Overwrite with valid GIF -> old PNG removed, GIF saved & served
+                code, up_gif = _http_json(
+                    f"{base}/api/exercises/{ex_id}/media",
+                    method="POST",
+                    payload={
+                        "filename": "my_lift.gif",
+                        "data_url": "data:image/gif;base64," + base64.b64encode(gif_bytes).decode(),
+                    },
+                )
+                self.assertEqual(code, 201)
+                gif_rel = up_gif["custom_media"]
+                self.assertTrue(gif_rel.endswith(".gif"))
+                gif_path = ROOT / "static" / gif_rel
+                created_files.append(gif_path)
+                self.assertFalse(png_path.exists())
+                self.assertTrue(gif_path.is_file())
+                served_gif = urllib.request.urlopen(f"{base}/{gif_rel}").read()
+                self.assertEqual(served_gif, gif_bytes)
+
+                # Delete custom media
+                code, del_res = _http_json(f"{base}/api/exercises/{ex_id}/media", method="DELETE")
+                self.assertEqual(code, 200)
+                self.assertEqual(del_res["exercise"]["custom_media"], "")
+                self.assertFalse(gif_path.exists())
+            finally:
+                for p in created_files:
+                    if p.exists():
+                        p.unlink()
+                if custom_dir.exists() and not any(custom_dir.iterdir()):
+                    custom_dir.rmdir()
                 srv.shutdown()
                 srv.server_close()
                 t.join(timeout=2)

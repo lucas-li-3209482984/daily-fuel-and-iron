@@ -3,6 +3,9 @@
 
   const DRAFT_STORAGE_KEY = "dfi_live_workout_draft_v2";
   const DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const PERISHABLE_AISLES = new Set(["Meat & Seafood", "Produce", "Dairy & Eggs", "Bakery"]);
+  const MAX_MEDIA_BYTES = 5 * 1024 * 1024;
+  const ALLOWED_MEDIA_EXTS = [".jpg", ".jpeg", ".png", ".webp", ".gif"];
   const EQUIPMENT_OPTIONS = ["Barbell", "Dumbbell", "Cable", "Machine", "Bodyweight", "Kettlebell", "Band"];
   const METRIC_LABELS = {
     weight_reps: "Weight × Reps",
@@ -48,6 +51,7 @@
       training_days: [0, 1, 3, 4],
       default_servings: 2,
       hide_pantry_in_grocery: true,
+      show_macros: false,
       water_glasses: 0,
       posture_resets_today: 0,
     },
@@ -104,6 +108,81 @@
     if (effort === "lazy") return `<span class="badge food">Lazy ≤20m</span>`;
     if (effort === "weekend") return `<span class="badge amber">Weekend</span>`;
     return `<span class="badge">Normal</span>`;
+  }
+
+  function formatMacrosText(obj) {
+    if (!state.settings?.show_macros || !obj) return "";
+    const parts = [];
+    if (obj.kcal != null && Number(obj.kcal) > 0) parts.push(`~${Math.round(Number(obj.kcal))} kcal`);
+    if (obj.protein_g != null && Number(obj.protein_g) > 0) parts.push(`${Math.round(Number(obj.protein_g))}g P`);
+    if (obj.carbs_g != null && Number(obj.carbs_g) >= 0) parts.push(`${Math.round(Number(obj.carbs_g))}g C`);
+    if (obj.fat_g != null && Number(obj.fat_g) >= 0) parts.push(`${Math.round(Number(obj.fat_g))}g F`);
+    return parts.join(" · ");
+  }
+
+  function formatMacrosPill(obj) {
+    const txt = formatMacrosText(obj);
+    return txt ? `<span class="macro-pill">${esc(txt)}</span>` : "";
+  }
+
+  function openPerishableCheckModal({ planId, recipe, onDone }) {
+    const ings = (recipe?.ingredients || []).filter((i) => !i.optional && String(i.name || "").trim());
+    const rowsHtml = ings.length
+      ? ings.map((i, idx) => {
+          const aisle = i.aisle || guessAisleClient(i.name || "");
+          const isPerishable = PERISHABLE_AISLES.has(aisle);
+          return `
+            <label class="perishable-item">
+              <div class="row" style="gap:9px;min-width:0;">
+                <input type="checkbox" class="pc-check" data-name="${esc(i.name)}" ${isPerishable ? "checked" : ""} />
+                <span style="font-size:13.5px;font-weight:500;">${esc(i.name)}</span>
+              </div>
+              <span class="badge ${isPerishable ? "amber" : ""}">${esc(aisle)}</span>
+            </label>
+          `;
+        }).join("")
+      : `<div class="subtitle">No non-optional ingredients listed for this recipe.</div>`;
+
+    const body = `
+      <div class="stack">
+        <p class="subtitle" style="margin:0;">
+          <strong>${esc(recipe?.title || "This meal")}</strong> is ready! Check any ingredients you <strong>used up / ran out of</strong> so they're marked out of stock in your Pantry for next time.
+        </p>
+        <div class="perishable-list">${rowsHtml}</div>
+      </div>
+    `;
+    const footer = `
+      <button type="button" class="ghost-btn" id="pcCancel">Cancel</button>
+      <div class="btn-row">
+        <button type="button" class="ghost-btn" id="pcSkip">Just Mark Cooked</button>
+        <button type="button" class="primary-btn" id="pcConfirm">Mark Cooked &amp; Update Pantry</button>
+      </div>
+    `;
+    openModal("Perishable Check — Pantry Decay", body, footer);
+
+    const submit = async (usedOut) => {
+      await api(`/api/plan/${planId}/mark-cooked`, {
+        method: "POST",
+        body: JSON.stringify({ cooked: true, used_out_of_stock: usedOut }),
+      });
+      await refreshCore();
+      closeModal();
+      toast(
+        usedOut.length
+          ? `Marked cooked ✓ · ${usedOut.length} item${usedOut.length === 1 ? "" : "s"} marked out of stock`
+          : "Marked cooked ✓"
+      );
+      if (onDone) await onDone();
+    };
+
+    document.getElementById("pcCancel").onclick = closeModal;
+    document.getElementById("pcSkip").onclick = runSafe(() => submit([]));
+    document.getElementById("pcConfirm").onclick = runSafe(() => {
+      const selected = Array.from(document.querySelectorAll(".pc-check"))
+        .filter((cb) => cb.checked)
+        .map((cb) => cb.dataset.name);
+      return submit(selected);
+    });
   }
 
   function formatWeight(kg) {
@@ -567,7 +646,8 @@
           </div>
           ${dinner ? `
             <h2 style="margin:10px 0 6px;font-size:20px;">${esc(dinner.title)}</h2>
-            <p class="subtitle">${dinner.total_min} min${dinner.protein_g ? ` · ~${dinner.protein_g}g protein` : ""}</p>
+            <p class="subtitle">${dinner.total_min} min${!state.settings.show_macros && dinner.protein_g ? ` · ~${dinner.protein_g}g protein` : ""}</p>
+            ${state.settings.show_macros ? `<div class="mt-8">${formatMacrosPill(dinner)}</div>` : ""}
             <div class="btn-row mt-12">
               <button class="primary-btn" id="todayCookMode">Start Cook Mode</button>
               <button class="ghost-btn" id="todayViewRecipe">Recipe</button>
@@ -855,10 +935,11 @@
           <div class="card recipe-card">
             <div class="row-between">
               ${effortBadge(r.effort)}
-              <span class="subtitle">${r.total_min}m${r.protein_g ? ` · ${r.protein_g}g P` : ""}</span>
+              <span class="subtitle">${r.total_min}m${!state.settings.show_macros && r.protein_g ? ` · ${r.protein_g}g P` : ""}</span>
             </div>
             <h3>${esc(r.title)}</h3>
             <p class="recipe-desc">${esc(r.description)}</p>
+            ${state.settings.show_macros ? `<div>${formatMacrosPill(r)}</div>` : ""}
             ${r.match ? `
               <div class="match-bar ${r.match.status}">
                 ${r.match.status === "ready"
@@ -962,7 +1043,8 @@
           <div class="btn-row">
             ${effortBadge(rec.effort)}
             <span class="badge">Prep ${rec.prep_min}m · Cook ${rec.cook_min}m</span>
-            ${rec.protein_g ? `<span class="badge food">~${rec.protein_g}g protein / serving</span>` : ""}
+            ${!state.settings.show_macros && rec.protein_g ? `<span class="badge food">~${rec.protein_g}g protein / serving</span>` : ""}
+            ${state.settings.show_macros ? formatMacrosPill(rec) : ""}
           </div>
           <div class="scaler-pill">
             <button type="button" id="rdMinus" title="Decrease servings">−</button>
@@ -1116,17 +1198,22 @@
     };
     document.getElementById("cookDoneBtn").onclick = runSafe(async () => {
       const td = state.dashboard?.today_dinner;
-      let markedToday = false;
       if (td && td.recipe_id === rec.id && td.plan_id && !td.cooked) {
-        await api(`/api/plan/${td.plan_id}`, { method: "PUT", body: JSON.stringify({ cooked: true }) });
-        await refreshCore();
-        markedToday = true;
+        clearInterval(state.cookTimerId);
+        closeModal();
+        openPerishableCheckModal({
+          planId: td.plan_id,
+          recipe: rec,
+          onDone: async () => {
+            if (state.view === "today" || state.view === "planner") {
+              await renderActiveView();
+            }
+          },
+        });
+        return;
       }
       closeModal();
-      toast(markedToday ? "Marked tonight's dinner cooked ✓ — enjoy!" : "Enjoy your meal!");
-      if (markedToday && (state.view === "today" || state.view === "planner")) {
-        await renderActiveView();
-      }
+      toast("Enjoy your meal!");
     });
   }
 
@@ -1226,10 +1313,13 @@
             <div><label class="field-label">Cook (min)</label><input class="input" type="number" min="0" id="reCook" value="${rec ? rec.cook_min : 15}" /></div>
             <div><label class="field-label">Servings</label><input class="input" type="number" min="1" max="16" id="reServings" value="${rec ? rec.servings : (state.settings.default_servings || 2)}" /></div>
           </div>
-          <div class="grid-2">
-            <div><label class="field-label">Protein per serving (g, leave empty to clear)</label><input class="input" type="number" min="0" id="reProt" value="${rec?.protein_g ?? ""}" placeholder="e.g. 42" /></div>
-            <div><label class="field-label">Tags (comma separated)</label><input class="input" id="reTags" value="${esc((rec?.tags || []).join(", "))}" placeholder="High Protein, Quick, One-Pan" /></div>
+          <div class="grid-4">
+            <div><label class="field-label">Calories (kcal)</label><input class="input" type="number" min="0" id="reKcal" value="${rec?.kcal ?? ""}" placeholder="e.g. 540" /></div>
+            <div><label class="field-label">Protein (g)</label><input class="input" type="number" min="0" id="reProt" value="${rec?.protein_g ?? ""}" placeholder="e.g. 42" /></div>
+            <div><label class="field-label">Carbs (g)</label><input class="input" type="number" min="0" id="reCarbs" value="${rec?.carbs_g ?? ""}" placeholder="e.g. 52" /></div>
+            <div><label class="field-label">Fat (g)</label><input class="input" type="number" min="0" id="reFat" value="${rec?.fat_g ?? ""}" placeholder="e.g. 14" /></div>
           </div>
+          <div><label class="field-label">Tags (comma separated)</label><input class="input" id="reTags" value="${esc((rec?.tags || []).join(", "))}" placeholder="High Protein, Quick, One-Pan" /></div>
           <div>
             <div class="row-between mb-12">
               <label class="field-label" style="margin:0;">Ingredients (supports fractions like 1/2 or 1 1/2 · auto-detects aisle)</label>
@@ -1281,7 +1371,10 @@
     document.getElementById("reAddIng").onclick = () => addIngRow();
     document.getElementById("reCancel").onclick = closeModal;
     document.getElementById("reSave").onclick = runSafe(async () => {
-      const protRaw = document.getElementById("reProt").value.trim();
+      const optInt = (id) => {
+        const raw = document.getElementById(id).value.trim();
+        return raw === "" ? null : Number(raw);
+      };
       const payload = {
         title: document.getElementById("reTitle").value.trim(),
         description: document.getElementById("reDesc").value.trim(),
@@ -1289,7 +1382,10 @@
         prep_min: Math.max(0, Number(document.getElementById("rePrep").value || 0)),
         cook_min: Math.max(0, Number(document.getElementById("reCook").value || 0)),
         servings: Math.max(1, Number(document.getElementById("reServings").value || 2)),
-        protein_g: protRaw === "" ? null : Number(protRaw),
+        protein_g: optInt("reProt"),
+        kcal: optInt("reKcal"),
+        carbs_g: optInt("reCarbs"),
+        fat_g: optInt("reFat"),
         tags: document.getElementById("reTags").value.split(",").map((x) => x.trim()).filter(Boolean),
         steps: document.getElementById("reSteps").value.split("\n").map((x) => x.trim()).filter(Boolean),
         notes: document.getElementById("reNotes").value.trim(),
@@ -1339,7 +1435,8 @@
               <option value="">— Empty dinner slot —</option>
               ${state.recipes.map((r) => `<option value="${r.id}" ${entry && entry.recipe_id === r.id ? "selected" : ""}>${esc(r.title)} (${r.total_min}m${r.protein_g ? `, ${r.protein_g}g P` : ""})</option>`).join("")}
             </select>
-            <div class="row" style="gap:8px;margin-top:4px;">
+            <div class="row" style="gap:8px;margin-top:4px;flex-wrap:wrap;">
+              ${state.settings.show_macros && entry?.recipe ? formatMacrosPill(entry.recipe) : ""}
               ${entry?.note ? `<span class="subtitle" style="margin:0;">${esc(entry.note)}</span>` : ""}
               ${entry?.is_leftover ? `<span class="badge amber">Leftovers · skipped from grocery list</span>` : ""}
             </div>
@@ -1394,9 +1491,21 @@
     });
     container.querySelectorAll("[data-cooked-id]").forEach((btn) => {
       btn.onclick = runSafe(async () => {
-        await api(`/api/plan/${btn.dataset.cookedId}`, {
+        const pid = Number(btn.dataset.cookedId);
+        const markCooked = btn.dataset.cooked === "1";
+        if (markCooked) {
+          const entry = (planRes.entries || []).find((e) => e.id === pid);
+          const rec = entry?.recipe || (entry ? await getRecipeById(entry.recipe_id) : null);
+          openPerishableCheckModal({
+            planId: pid,
+            recipe: rec,
+            onDone: async () => { await renderActiveView(); },
+          });
+          return;
+        }
+        await api(`/api/plan/${pid}`, {
           method: "PUT",
-          body: JSON.stringify({ cooked: btn.dataset.cooked === "1" }),
+          body: JSON.stringify({ cooked: false }),
         });
         await renderActiveView();
       });
@@ -1586,7 +1695,12 @@
                 <span class="badge food">${esc(ex.tempo || "2-0-1-0")}</span>
               </div>
               <h3 style="margin:0;font-size:17px;">${esc(ex.name)}</h3>
-              ${ex.demo_slug ? `
+              ${ex.custom_media ? `
+                <div class="atlas-thumb-custom">
+                  <img src="${esc(ex.custom_media)}" alt="${esc(ex.name)} custom media" loading="lazy" />
+                  <span class="atlas-thumb-tag">Custom Media</span>
+                </div>
+              ` : ex.demo_slug ? `
                 <div class="atlas-thumb-pair">
                   <div class="atlas-thumb">
                     <img src="img/exercises/${esc(ex.demo_slug)}/0.jpg" alt="${esc(ex.name)} start" loading="lazy" />
@@ -1870,6 +1984,22 @@
         </div>
 
         <div>
+          <label class="field-label">Upload Form Photo or GIF (max 5 MB)</label>
+          ${isEdit ? `
+            <div class="media-dropzone" id="exMediaDrop">
+              <input type="file" id="exMediaInput" accept=".jpg,.jpeg,.png,.webp,.gif,image/jpeg,image/png,image/webp,image/gif" class="hidden" />
+              <div style="font-size:13.5px;font-weight:600;">Drag &amp; drop a photo/GIF here, or click to browse</div>
+              <div class="subtitle" style="margin-top:3px;">JPG, PNG, WebP, or GIF · max 5 MB · saved locally</div>
+              <div id="exMediaPreview"></div>
+            </div>
+          ` : `
+            <div class="callout-box" style="margin:0;padding:10px 12px;">
+              <span class="subtitle">Save the exercise first to upload a custom photo or GIF.</span>
+            </div>
+          `}
+        </div>
+
+        <div>
           <label class="field-label">Movement Schematic Pattern (Live Preview)</label>
           <select class="select mb-12" id="exPattern">
             ${window.Diagrams.MOVEMENT_PATTERNS.map((p) => `<option value="${esc(p.id)}" ${ex.movement_pattern === p.id ? "selected" : ""}>${esc(p.label)}</option>`).join("")}
@@ -1950,6 +2080,81 @@
 
     document.getElementById("exCancel").onclick = closeModal;
     if (isEdit) {
+      let currentCustomMedia = ex.custom_media || "";
+      const dropEl = document.getElementById("exMediaDrop");
+      const fileInp = document.getElementById("exMediaInput");
+      const prevWrap = document.getElementById("exMediaPreview");
+
+      const paintMediaPreview = () => {
+        if (!prevWrap) return;
+        if (!currentCustomMedia) {
+          prevWrap.innerHTML = "";
+          return;
+        }
+        prevWrap.innerHTML = `
+          <div class="media-preview-row" id="exMediaPrevRow">
+            <img class="media-preview-thumb" src="${esc(currentCustomMedia)}" alt="Custom media preview" />
+            <div style="flex:1;min-width:0;">
+              <span class="badge custom-media-badge">Custom Media</span>
+              <div class="subtitle" style="margin-top:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(currentCustomMedia)}</div>
+            </div>
+            <button type="button" class="danger-btn" id="exMediaRemoveBtn">Remove</button>
+          </div>
+        `;
+        document.getElementById("exMediaPrevRow").onclick = (ev) => ev.stopPropagation();
+        document.getElementById("exMediaRemoveBtn").onclick = runSafe(async (ev) => {
+          ev.stopPropagation();
+          await api(`/api/exercises/${ex.id}/media`, { method: "DELETE" });
+          currentCustomMedia = "";
+          ex.custom_media = "";
+          paintMediaPreview();
+          await ensureExercisesLoaded(true);
+          toast("Custom media removed");
+        });
+      };
+
+      const uploadFile = (file) => {
+        if (!file) return;
+        const lower = (file.name || "").toLowerCase();
+        if (!ALLOWED_MEDIA_EXTS.some((ext) => lower.endsWith(ext))) {
+          return toast("Unsupported file type. Use JPG, PNG, WebP, or GIF.");
+        }
+        if (file.size > MAX_MEDIA_BYTES) {
+          return toast("File exceeds 5 MB limit.");
+        }
+        const reader = new FileReader();
+        reader.onload = runSafe(async () => {
+          const dataUrl = String(reader.result || "");
+          const res = await api(`/api/exercises/${ex.id}/media`, {
+            method: "POST",
+            body: JSON.stringify({ filename: file.name, data_url: dataUrl }),
+          });
+          currentCustomMedia = res.custom_media || "";
+          ex.custom_media = currentCustomMedia;
+          paintMediaPreview();
+          await ensureExercisesLoaded(true);
+          toast("Custom media uploaded ✓");
+        });
+        reader.readAsDataURL(file);
+      };
+
+      paintMediaPreview();
+      if (dropEl && fileInp) {
+        dropEl.onclick = () => fileInp.click();
+        fileInp.onchange = () => {
+          if (fileInp.files && fileInp.files[0]) uploadFile(fileInp.files[0]);
+          fileInp.value = "";
+        };
+        dropEl.ondragover = (ev) => { ev.preventDefault(); dropEl.classList.add("dragover"); };
+        dropEl.ondragleave = () => dropEl.classList.remove("dragover");
+        dropEl.ondrop = (ev) => {
+          ev.preventDefault();
+          dropEl.classList.remove("dragover");
+          const file = ev.dataTransfer?.files?.[0];
+          if (file) uploadFile(file);
+        };
+      }
+
       document.getElementById("exDelete").onclick = runSafe(async () => {
         if (!confirm(`Delete "${ex.name}" from your exercise library?`)) return;
         await api(`/api/exercises/${ex.id}`, { method: "DELETE" });
@@ -2813,6 +3018,10 @@
             <input type="checkbox" id="hidePantryToggle" ${state.settings.hide_pantry_in_grocery ? "checked" : ""} />
             <span>Auto-hide stocked pantry staples from Grocery List</span>
           </label>
+          <label class="row" style="margin-top:4px;cursor:pointer;">
+            <input type="checkbox" id="showMacrosToggle" ${state.settings.show_macros ? "checked" : ""} />
+            <span>Show optional macro estimates (kcal / P / C / F)</span>
+          </label>
           <div class="row-between mt-12" style="border-top:1px solid var(--border);padding-top:12px;">
             <a class="ghost-btn" href="/api/export" download="daily-fuel-backup.json" style="text-decoration:none;">Export JSON Backup</a>
             <button class="danger-btn" id="clearDemoBtn">Clear Demo Gym Sessions</button>
@@ -2855,6 +3064,11 @@
     document.getElementById("hidePantryToggle").onchange = runSafe(async (e) => {
       await api("/api/settings", { method: "PUT", body: JSON.stringify({ hide_pantry_in_grocery: e.target.checked }) });
       toast("Preference saved");
+    });
+    document.getElementById("showMacrosToggle").onchange = runSafe(async (e) => {
+      await api("/api/settings", { method: "PUT", body: JSON.stringify({ show_macros: e.target.checked }) });
+      state.settings.show_macros = e.target.checked;
+      toast(e.target.checked ? "Optional macro estimates enabled" : "Macro estimates hidden");
     });
     document.getElementById("clearDemoBtn").onclick = runSafe(async () => {
       if (!confirm("Remove the pre-seeded demo workout sessions?")) return;
