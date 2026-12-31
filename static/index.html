@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Daily Fuel &amp; Iron</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">F&amp;I</div>
+        <div>
+          <div class="brand-title">Fuel &amp; Iron</div>
+          <div class="brand-sub">Meals · Groceries · Gym</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="mainNav">
+        <button class="nav-btn active" data-view="today">
+          <span class="nav-dot dot-neutral"></span> Today
+        </button>
+        <button class="nav-btn" data-view="recipes">
+          <span class="nav-dot dot-food"></span> Dinners &amp; Fridge
+        </button>
+        <button class="nav-btn" data-view="planner">
+          <span class="nav-dot dot-food"></span> Week Plan
+        </button>
+        <button class="nav-btn" data-view="grocery">
+          <span class="nav-dot dot-food"></span> Grocery List
+          <span class="nav-badge" id="groceryBadge">0</span>
+        </button>
+        <div class="nav-divider"></div>
+        <button class="nav-btn" data-view="gym">
+          <span class="nav-dot dot-iron"></span> Gym &amp; Templates
+        </button>
+        <button class="nav-btn" data-view="progress">
+          <span class="nav-dot dot-iron"></span> Progress &amp; Log
+        </button>
+        <div class="nav-divider"></div>
+        <button class="nav-btn" data-view="settings">
+          <span class="nav-dot dot-muted"></span> Pantry &amp; Settings
+        </button>
+      </nav>
+
+      <div class="sidebar-footer stack" style="gap:6px;">
+        <button class="ghost-btn full" id="howToBtn">How to Use (3 Steps)</button>
+        <button class="ghost-btn full" id="themeToggle">Toggle Theme</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="pageTitle">Today</h1>
+          <p class="subtitle" id="pageSubtitle">Loading your week…</p>
+        </div>
+        <div class="topbar-actions" id="topbarActions"></div>
+      </header>
+
+      <section id="view-today" class="view active"></section>
+      <section id="view-recipes" class="view"></section>
+      <section id="view-planner" class="view"></section>
+      <section id="view-grocery" class="view"></section>
+      <section id="view-gym" class="view"></section>
+      <section id="view-progress" class="view"></section>
+      <section id="view-settings" class="view"></section>
+    </main>
+  </div>
+
+  <!-- Live Workout Drawer / Modal -->
+  <div class="modal-backdrop hidden" id="workoutModal">
+    <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="lwTitle">
+      <div class="modal-header">
+        <div>
+          <div class="row" style="gap:8px;flex-wrap:wrap;">
+            <h2 id="lwTitle">Live Session</h2>
+            <span class="badge iron" id="lwElapsed" title="Elapsed workout time">00:00</span>
+          </div>
+          <p class="subtitle" id="lwSubtitle"></p>
+        </div>
+        <div class="lw-header-right">
+          <div class="rest-timer hidden" id="restTimer">
+            <span id="restTimerDisplay">01:30</span>
+            <button class="chip-btn" id="restMinus15" type="button">-15s</button>
+            <button class="chip-btn" id="restPlus30" type="button">+30s</button>
+            <button class="chip-btn" id="restSkip" type="button">Skip</button>
+          </div>
+          <button class="icon-btn" id="lwClose" type="button" title="Minimize (keeps draft saved)">✕</button>
+        </div>
+      </div>
+      <div class="modal-body" id="lwBody"></div>
+      <div class="modal-footer">
+        <input type="text" id="lwNotes" class="input" style="flex:1;min-width:220px;" placeholder="Session notes (how did energy/form feel?)" />
+        <div class="btn-row">
+          <button class="ghost-btn" id="lwCancel" type="button">Discard</button>
+          <button class="primary-btn iron" id="lwSave" type="button">Finish &amp; Save Workout</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Generic Slide-Over / Dialog Modal -->
+  <div class="modal-backdrop hidden" id="appModal">
+    <div class="modal" id="appModalBox" role="dialog" aria-modal="true" aria-labelledby="appModalTitle">
+      <div class="modal-header">
+        <h2 id="appModalTitle">Dialog</h2>
+        <button class="icon-btn" id="appModalClose" type="button" title="Close">✕</button>
+      </div>
+      <div class="modal-body" id="appModalBody"></div>
+      <div class="modal-footer" id="appModalFooter"></div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="diagrams.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

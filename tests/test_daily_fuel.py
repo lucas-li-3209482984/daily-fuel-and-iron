@@ -1,0 +1,644 @@
+"""Unit and live HTTP integration tests for Daily Fuel & Iron."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from app_db import get_conn, init_db, serialize_exercise, serialize_recipe
+from logic import (
+    auto_fill_week,
+    build_grocery_list,
+    calculate_barbell_plates,
+    calculate_warmup_sets,
+    estimate_e1rm,
+    guess_aisle,
+    match_recipes_to_pantry,
+    normalize_name,
+    suggest_progression,
+)
+from server import make_handler
+
+
+def _http_json(url: str, method: str = "GET", payload: dict | str | None = None) -> tuple[int, dict]:
+    data = None
+    headers = {}
+    if payload is not None:
+        data = payload.encode("utf-8") if isinstance(payload, str) else json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        try:
+            return err.code, json.loads(err.read().decode("utf-8"))
+        finally:
+            err.close()
+
+
+class TestLogicAndDB(unittest.TestCase):
+    def test_normalize_aliases_and_plurals(self):
+        self.assertEqual(normalize_name("Spring Onions"), "green onion")
+        self.assertEqual(normalize_name("Fresh garlic cloves"), "garlic")
+        self.assertEqual(normalize_name("Capsicum"), "bell pepper")
+        self.assertEqual(normalize_name("Greek Yoghurt"), "greek yogurt")
+        self.assertEqual(normalize_name("asparagus"), "asparagus")
+        self.assertEqual(normalize_name("couscous"), "couscous")
+        self.assertEqual(normalize_name("hummus"), "hummus")
+        self.assertEqual(normalize_name("oats"), "oats")
+        self.assertEqual(normalize_name("berries"), "berry")
+        self.assertEqual(normalize_name("cherries"), "cherry")
+
+    def test_guess_aisle(self):
+        self.assertEqual(guess_aisle("Chicken thigh"), "Meat & Seafood")
+        self.assertEqual(guess_aisle("Soy sauce"), "Spices & Sauces")
+        self.assertEqual(guess_aisle("Garlic powder"), "Spices & Sauces")
+        self.assertEqual(guess_aisle("Frozen peas"), "Frozen")
+        self.assertEqual(guess_aisle("Canned tomatoes"), "Pantry & Dry Goods")
+        self.assertEqual(guess_aisle("Broccoli"), "Produce")
+
+    def test_fridge_matcher_ranking_and_broad_cut(self):
+        recipes = [
+            {
+                "id": 1,
+                "title": "Egg Fried Rice",
+                "effort": "lazy",
+                "prep_min": 5,
+                "cook_min": 10,
+                "ingredients": [
+                    {"name": "Eggs"},
+                    {"name": "Jasmine rice"},
+                    {"name": "Soy sauce"},
+                ],
+            },
+            {
+                "id": 2,
+                "title": "Chicken Bowl",
+                "effort": "lazy",
+                "prep_min": 5,
+                "cook_min": 15,
+                "ingredients": [
+                    {"name": "Chicken thigh"},
+                    {"name": "Garlic"},
+                ],
+            },
+            {
+                "id": 3,
+                "title": "Steak Dinner",
+                "effort": "weekend",
+                "prep_min": 15,
+                "cook_min": 25,
+                "ingredients": [
+                    {"name": "Steak"},
+                    {"name": "Sweet potato"},
+                    {"name": "Parsley"},
+                ],
+            },
+        ]
+        matched = match_recipes_to_pantry(recipes, ["eggs"], pantry_items=["jasmine rice", "soy sauce"])
+        self.assertEqual(matched[0]["title"], "Egg Fried Rice")
+        self.assertEqual(matched[0]["match"]["status"], "ready")
+        self.assertEqual(matched[0]["match"]["missing_count"], 0)
+        self.assertEqual(matched[-1]["match"]["status"], "need_shop")
+
+        # Broad fridge token "chicken" matches "Chicken thigh", while pantry "Garlic powder" does NOT match "Garlic"
+        broad_res = match_recipes_to_pantry([recipes[1]], ["chicken"], pantry_items=["garlic powder"])
+        self.assertEqual(broad_res[0]["match"]["matched_user"], ["Chicken thigh"])
+        self.assertEqual(broad_res[0]["match"]["missing"], ["Garlic"])
+
+    def test_compound_pantry_never_hides_whole_ingredients_in_grocery(self):
+        recipes_by_id = {
+            1: {
+                "id": 1,
+                "title": "Fresh Dinner",
+                "servings": 2,
+                "ingredients": [
+                    {"name": "Garlic", "qty": 3, "unit": "clove", "aisle": "Produce"},
+                    {"name": "Onion", "qty": 1, "unit": "pcs", "aisle": "Produce"},
+                    {"name": "Potato", "qty": 400, "unit": "g", "aisle": "Produce"},
+                    {"name": "Milk", "qty": 200, "unit": "ml", "aisle": "Dairy & Eggs"},
+                    {"name": "Rice", "qty": 1, "unit": "cup", "aisle": "Pantry & Dry Goods"},
+                    {"name": "Chicken", "qty": 400, "unit": "g", "aisle": "Meat & Seafood"},
+                ],
+            }
+        }
+        pantry = [
+            {"name": "Garlic powder", "in_stock": 1},
+            {"name": "Green onion", "in_stock": 1},
+            {"name": "Sweet potato", "in_stock": 1},
+            {"name": "Coconut milk", "in_stock": 1},
+            {"name": "Rice vinegar", "in_stock": 1},
+            {"name": "Chicken stock", "in_stock": 1},
+        ]
+        res = build_grocery_list([{"recipe_id": 1, "servings": 2}], recipes_by_id, pantry, [], set(), hide_pantry=True)
+        names = {item["name"] for bucket in res["aisles"] for item in bucket["items"]}
+        self.assertEqual(names, {"Garlic", "Onion", "Potato", "Milk", "Rice", "Chicken"})
+        self.assertEqual(res["skipped_pantry"], [])
+
+    def test_grocery_merge_pantry_deduction_and_leftovers_skip(self):
+        recipes_by_id = {
+            1: {
+                "id": 1,
+                "title": "Bowl A",
+                "servings": 2,
+                "ingredients": [
+                    {"name": "Chicken thigh", "qty": 400, "unit": "g", "aisle": "Meat & Seafood"},
+                    {"name": "Soy sauce", "qty": 2, "unit": "tbsp", "aisle": "Spices & Sauces"},
+                ],
+            },
+            2: {
+                "id": 2,
+                "title": "Bowl B",
+                "servings": 2,
+                "ingredients": [
+                    {"name": "Chicken thigh", "qty": 700, "unit": "g", "aisle": "Meat & Seafood"},
+                    {"name": "Broccoli", "qty": 1, "unit": "pcs", "aisle": "Produce"},
+                ],
+            },
+        }
+        plan = [
+            {"recipe_id": 1, "servings": 2, "is_leftover": 0},
+            {"recipe_id": 2, "servings": 2, "is_leftover": 0},
+            {"recipe_id": 2, "servings": 2, "is_leftover": 1},  # Leftover night must NOT double shopping!
+        ]
+        pantry = [{"name": "Soy sauce", "in_stock": 1}]
+        manual = [{"id": 9, "name": "Bananas", "qty": 1, "unit": "bunch", "aisle": "Produce", "checked": 0}]
+        res = build_grocery_list(plan, recipes_by_id, pantry, manual, set(), hide_pantry=True)
+
+        self.assertEqual(res["total_items"], 3)
+        self.assertEqual(len(res["skipped_pantry"]), 1)
+        meat = next(a for a in res["aisles"] if a["aisle"] == "Meat & Seafood")
+        self.assertEqual(meat["items"][0]["amount"], "1.1 kg")
+        prod = next(a for a in res["aisles"] if a["aisle"] == "Produce")
+        broc = next(i for i in prod["items"] if i["name"] == "Broccoli")
+        self.assertEqual(broc["amount"], "1 pcs")
+
+    def test_auto_fill_week_covers_seven_days(self):
+        recipes = [
+            {
+                "id": i,
+                "title": f"Meal {i}",
+                "effort": "lazy" if i % 2 == 0 else "weekend",
+                "prep_min": 5,
+                "cook_min": 15,
+                "protein_g": 40 if i % 2 == 0 else 20,
+                "tags": [],
+            }
+            for i in range(1, 10)
+        ]
+        plan = auto_fill_week(recipes, "2026-12-28", training_days={0, 2, 4})
+        self.assertEqual(len(plan), 7)
+        self.assertEqual(len({p["recipe_id"] for p in plan}), 7)
+
+    def test_progression_rpe_aware_and_timed(self):
+        # Clean progression at RPE <= 8.5 -> bump weight
+        up = suggest_progression(
+            target_sets=3,
+            rep_min=6,
+            rep_max=8,
+            last_working_sets=[
+                {"weight_kg": 60, "reps": 8, "rpe": 8.0},
+                {"weight_kg": 60, "reps": 8, "rpe": 8.5},
+                {"weight_kg": 60, "reps": 8, "rpe": 8.5},
+            ],
+            increment_kg=2.5,
+        )
+        self.assertEqual(up["action"], "increase_weight")
+        self.assertEqual(up["suggested_weight"], 62.5)
+
+        # Grind at RPE >= 9.5 -> consolidate load instead of auto-bumping!
+        grind = suggest_progression(
+            target_sets=3,
+            rep_min=6,
+            rep_max=8,
+            last_working_sets=[
+                {"weight_kg": 60, "reps": 8, "rpe": 8.5},
+                {"weight_kg": 60, "reps": 8, "rpe": 9.0},
+                {"weight_kg": 60, "reps": 8, "rpe": 9.5},
+            ],
+            increment_kg=2.5,
+        )
+        self.assertEqual(grind["action"], "consolidate")
+        self.assertEqual(grind["suggested_weight"], 60.0)
+
+        # Timed hold hit rep_max -> +5s
+        timed_up = suggest_progression(
+            target_sets=2,
+            rep_min=30,
+            rep_max=45,
+            last_working_sets=[{"weight_kg": 0, "reps": 45}, {"weight_kg": 0, "reps": 45}],
+            is_bodyweight=True,
+            metric_type="timed_sec",
+        )
+        self.assertEqual(timed_up["action"], "add_seconds")
+        self.assertEqual(timed_up["suggested_reps"], 50)
+
+        # Timed hold building seconds
+        timed_build = suggest_progression(
+            target_sets=2,
+            rep_min=30,
+            rep_max=45,
+            last_working_sets=[{"weight_kg": 0, "reps": 35}, {"weight_kg": 0, "reps": 30}],
+            is_bodyweight=True,
+            metric_type="timed_sec",
+        )
+        self.assertEqual(timed_build["action"], "build_seconds")
+        self.assertEqual(timed_build["suggested_reps"], 35)
+
+        # Standard build reps & bodyweight add reps
+        hold = suggest_progression(
+            target_sets=3,
+            rep_min=6,
+            rep_max=8,
+            last_working_sets=[{"weight_kg": 60, "reps": 8}, {"weight_kg": 60, "reps": 7}, {"weight_kg": 60, "reps": 6}],
+            increment_kg=2.5,
+        )
+        self.assertEqual(hold["action"], "build_reps")
+        self.assertEqual(hold["suggested_weight"], 60)
+
+        bw = suggest_progression(
+            target_sets=3,
+            rep_min=6,
+            rep_max=10,
+            last_working_sets=[{"weight_kg": 0, "reps": 10}, {"weight_kg": 0, "reps": 10}, {"weight_kg": 0, "reps": 10}],
+            is_bodyweight=True,
+        )
+        self.assertEqual(bw["action"], "add_reps")
+        self.assertEqual(bw["suggested_reps"], 11)
+
+    def test_warmup_sets_and_barbell_plates(self):
+        ramp = calculate_warmup_sets(80)
+        self.assertEqual(len(ramp), 4)
+        self.assertEqual([(s["weight_kg"], s["reps"]) for s in ramp], [(20.0, 10), (40.0, 5), (57.5, 3), (70.0, 1)])
+
+        plates = calculate_barbell_plates(72.5)
+        self.assertEqual(plates["bar_weight_kg"], 20.0)
+        self.assertEqual(plates["per_side_kg"], 26.25)
+        self.assertEqual(plates["plates_per_side"], [25, 1.25])
+        self.assertEqual(plates["achieved_weight_kg"], 72.5)
+        self.assertEqual(plates["remainder_kg"], 0.0)
+
+    def test_e1rm(self):
+        self.assertEqual(estimate_e1rm(100, 1), 100.0)
+        self.assertEqual(estimate_e1rm(100, 6), 120.0)
+        self.assertEqual(estimate_e1rm(0, 10), 0.0)
+
+    def test_deload_detector_flags_stalled_high_rpe(self):
+        from logic import detect_deload_signals
+        signals = detect_deload_signals([
+            {
+                "exercise_id": 1,
+                "exercise_name": "Barbell Bench Press",
+                "sessions": [
+                    {"date": "2026-12-01", "best_e1rm": 80.0, "top_weight": 65.0, "max_rpe": 8.5},
+                    {"date": "2026-12-08", "best_e1rm": 79.0, "top_weight": 65.0, "max_rpe": 9.5},
+                    {"date": "2026-12-15", "best_e1rm": 79.0, "top_weight": 65.0, "max_rpe": 9.5},
+                ],
+            },
+            {
+                "exercise_id": 2,
+                "exercise_name": "Barbell Back Squat",
+                "sessions": [
+                    {"date": "2026-12-01", "best_e1rm": 100.0, "top_weight": 80.0, "max_rpe": 8.0},
+                    {"date": "2026-12-08", "best_e1rm": 105.0, "top_weight": 82.5, "max_rpe": 8.0},
+                    {"date": "2026-12-15", "best_e1rm": 107.5, "top_weight": 85.0, "max_rpe": 8.0},
+                ],
+            },
+        ])
+        self.assertEqual(len(signals), 1)
+        self.assertEqual(signals[0]["exercise_name"], "Barbell Bench Press")
+        self.assertTrue(signals[0]["high_rpe"])
+
+    def test_authentic_assets_and_22_exercise_coaching_metadata(self):
+        # Verify all 32 Wger SVGs exist on disk
+        wger_dir = ROOT / "static" / "img" / "wger"
+        self.assertTrue((wger_dir / "muscular_system_front.svg").is_file())
+        self.assertTrue((wger_dir / "muscular_system_back.svg").is_file())
+        for mid in range(1, 16):
+            self.assertTrue((wger_dir / "main" / f"muscle-{mid}.svg").is_file(), f"Missing main/muscle-{mid}.svg")
+            self.assertTrue((wger_dir / "secondary" / f"muscle-{mid}.svg").is_file(), f"Missing secondary/muscle-{mid}.svg")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "test.db"
+            init_db(db, seed_demo=True)
+            with get_conn(db) as conn:
+                recipes = [serialize_recipe(r) for r in conn.execute("SELECT * FROM recipes").fetchall()]
+                self.assertGreaterEqual(len(recipes), 14)
+
+                exercises = [serialize_exercise(r) for r in conn.execute("SELECT * FROM exercises").fetchall()]
+                self.assertEqual(len(exercises), 22)
+
+                patterns = set()
+                by_name = {}
+                for ex in exercises:
+                    by_name[ex["name"]] = ex
+                    self.assertTrue(ex["posture_cues"], f"Missing posture_cues on {ex['name']}")
+                    self.assertTrue(ex["execution_steps"], f"Missing execution_steps on {ex['name']}")
+                    self.assertTrue(ex["common_mistakes"], f"Missing common_mistakes on {ex['name']}")
+                    self.assertTrue(ex["tempo"], f"Missing tempo on {ex['name']}")
+                    self.assertTrue(ex["target_rir"], f"Missing target_rir on {ex['name']}")
+                    self.assertTrue(ex["rom_landmarks"].get("stretch"), f"Missing rom stretch on {ex['name']}")
+                    self.assertTrue(ex["rom_landmarks"].get("lockout"), f"Missing rom lockout on {ex['name']}")
+                    self.assertTrue(ex["wger_primary"], f"Missing wger_primary on {ex['name']}")
+                    self.assertEqual(ex["image_slug"], "", f"Stale image_slug on {ex['name']}")
+                    self.assertNotEqual(ex["movement_pattern"], "general", f"Generic pattern on {ex['name']}")
+                    patterns.add(ex["movement_pattern"])
+
+                    slug = ex["demo_slug"]
+                    self.assertTrue(slug, f"Missing demo_slug on {ex['name']}")
+                    self.assertTrue((ROOT / "static" / "img" / "exercises" / slug / "0.jpg").is_file(), f"Missing {slug}/0.jpg")
+                    self.assertTrue((ROOT / "static" / "img" / "exercises" / slug / "1.jpg").is_file(), f"Missing {slug}/1.jpg")
+
+                # All 22 seeded exercises have distinct biomechanical patterns
+                self.assertEqual(len(patterns), 22)
+
+                # Enforce anatomical accuracy spot checks
+                self.assertNotIn(9, by_name["Lateral Raise"]["wger_primary"])
+                self.assertNotIn(9, by_name["Lateral Raise"]["wger_secondary"])
+                self.assertNotIn(4, by_name["Wall Angels"]["wger_primary"])
+                self.assertNotIn(4, by_name["Wall Angels"]["wger_secondary"])
+                self.assertEqual(by_name["Standing Calf Raise"]["tempo"], "2-2-1-1")
+                self.assertEqual(by_name["Plank"]["metric_type"], "timed_sec")
+                self.assertEqual(by_name["Kneeling Hip Flexor Stretch"]["metric_type"], "per_side_sec")
+                self.assertTrue(by_name["Kneeling Hip Flexor Stretch"]["is_unilateral"])
+                self.assertTrue(by_name["Walking Lunge"]["is_unilateral"])
+                self.assertEqual(by_name["Walking Lunge"]["load_mode"], "per_dumbbell")
+
+                tpl_names = [r["name"] for r in conn.execute("SELECT name FROM workout_templates").fetchall()]
+                self.assertEqual(len(tpl_names), 5)
+                self.assertIn("10-Min Desk Posture & Spine Reset", tpl_names)
+
+    def test_legacy_db_migration_upgrades_cleanly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "legacy.db"
+            # Simulate an old pre-upgrade schema lacking new columns
+            with get_conn(db) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                    CREATE TABLE recipes (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT DEFAULT '', effort TEXT NOT NULL DEFAULT 'normal', prep_min INTEGER NOT NULL DEFAULT 10, cook_min INTEGER NOT NULL DEFAULT 20, servings INTEGER NOT NULL DEFAULT 2, protein_g INTEGER, tags_json TEXT NOT NULL DEFAULT '[]', ingredients_json TEXT NOT NULL DEFAULT '[]', steps_json TEXT NOT NULL DEFAULT '[]', notes TEXT DEFAULT '', is_demo INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+                    CREATE TABLE pantry_items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, norm_name TEXT NOT NULL UNIQUE, aisle TEXT NOT NULL DEFAULT 'Pantry & Dry Goods', in_stock INTEGER NOT NULL DEFAULT 1, is_staple INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+                    CREATE TABLE meal_plan (id INTEGER PRIMARY KEY AUTOINCREMENT, plan_date TEXT NOT NULL, slot TEXT NOT NULL DEFAULT 'dinner', recipe_id INTEGER, servings INTEGER NOT NULL DEFAULT 2, note TEXT DEFAULT '', cooked INTEGER NOT NULL DEFAULT 0, UNIQUE(plan_date, slot));
+                    CREATE TABLE grocery_manual (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, qty REAL DEFAULT 0, unit TEXT DEFAULT '', aisle TEXT NOT NULL DEFAULT 'Other', checked INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+                    CREATE TABLE grocery_checks (item_key TEXT PRIMARY KEY, checked_at TEXT NOT NULL DEFAULT (datetime('now')));
+                    CREATE TABLE exercises (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, muscle_group TEXT NOT NULL, equipment TEXT DEFAULT 'Barbell', is_bodyweight INTEGER NOT NULL DEFAULT 0, increment_kg REAL NOT NULL DEFAULT 2.5, notes TEXT DEFAULT '', movement_pattern TEXT NOT NULL DEFAULT 'general', primary_muscles_json TEXT NOT NULL DEFAULT '[]', secondary_muscles_json TEXT NOT NULL DEFAULT '[]', posture_cues_json TEXT NOT NULL DEFAULT '[]', execution_steps_json TEXT NOT NULL DEFAULT '[]', common_mistakes_json TEXT NOT NULL DEFAULT '[]', easy_swap TEXT DEFAULT '', image_slug TEXT DEFAULT 'bench_press');
+                    CREATE TABLE workout_templates (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, day_hint TEXT DEFAULT '', focus TEXT DEFAULT '', est_minutes INTEGER NOT NULL DEFAULT 45, exercises_json TEXT NOT NULL DEFAULT '[]', is_demo INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+                    CREATE TABLE workout_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, template_id INTEGER, name TEXT NOT NULL, session_date TEXT NOT NULL, duration_min INTEGER DEFAULT 0, notes TEXT DEFAULT '', is_demo INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+                    CREATE TABLE workout_sets (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, exercise_id INTEGER NOT NULL, set_order INTEGER NOT NULL DEFAULT 1, set_type TEXT NOT NULL DEFAULT 'working', weight_kg REAL NOT NULL DEFAULT 0, reps INTEGER NOT NULL DEFAULT 0, rpe REAL, done INTEGER NOT NULL DEFAULT 1);
+                    INSERT INTO exercises (name, muscle_group, image_slug, posture_cues_json) VALUES ('Barbell Bench Press', 'Chest', 'bench_press', '["Old cue"]');
+                    """
+                )
+            init_db(db, seed_demo=True)
+            with get_conn(db) as conn:
+                bench = serialize_exercise(
+                    conn.execute("SELECT * FROM exercises WHERE name = 'Barbell Bench Press'").fetchone()
+                )
+                self.assertEqual(bench["demo_slug"], "bench_press")
+                self.assertEqual(bench["image_slug"], "")
+                self.assertEqual(bench["wger_primary"], [4])
+                self.assertEqual(bench["movement_pattern"], "barbell_bench")
+
+    def test_live_http_endpoints_crud_and_edge_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "http_test.db"
+            init_db(db, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+
+                # Dashboard & templates
+                code, dash = _http_json(f"{base}/api/dashboard")
+                self.assertEqual(code, 200)
+                self.assertEqual(len(dash["days"]), 7)
+                self.assertEqual(dash["settings"]["unit"], "kg")
+
+                code, tpls = _http_json(f"{base}/api/workouts/templates")
+                self.assertEqual(code, 200)
+                self.assertEqual(len(tpls["templates"]), 5)
+                first_ex = tpls["templates"][0]["exercises"][0]
+                self.assertIn("tempo", first_ex)
+                self.assertIn("wger_primary", first_ex)
+                self.assertIn("demo_slug", first_ex)
+                self.assertIn("suggestion", first_ex)
+
+                # Create, Edit, Duplicate 409, and Delete Exercise
+                code, created = _http_json(
+                    f"{base}/api/exercises",
+                    method="POST",
+                    payload={
+                        "name": "Bulgarian Split Squat",
+                        "muscle_group": "Legs",
+                        "equipment": "Dumbbell",
+                        "load_mode": "per_dumbbell",
+                        "is_unilateral": True,
+                        "wger_primary": [10, 8],
+                        "tempo": "3-1-1-0",
+                    },
+                )
+                self.assertEqual(code, 201)
+                ex_id = created["exercise"]["id"]
+                self.assertTrue(created["exercise"]["is_unilateral"])
+
+                # Duplicate exercise name -> HTTP 409 (NOT 500)
+                dup_code, _ = _http_json(
+                    f"{base}/api/exercises",
+                    method="POST",
+                    payload={"name": "Bulgarian Split Squat", "muscle_group": "Legs"},
+                )
+                self.assertEqual(dup_code, 409)
+
+                # Invalid JSON -> HTTP 400 (NOT 500)
+                bad_code, _ = _http_json(f"{base}/api/exercises", method="POST", payload="{bad json")
+                self.assertEqual(bad_code, 400)
+
+                # PUT /api/exercises/<id>
+                code, edited = _http_json(
+                    f"{base}/api/exercises/{ex_id}",
+                    method="PUT",
+                    payload={"tempo": "3-2-1-0", "target_rir": "0–1 RIR"},
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(edited["exercise"]["tempo"], "3-2-1-0")
+                self.assertEqual(edited["exercise"]["target_rir"], "0–1 RIR")
+
+                # PUT /api/workouts/templates/<id>
+                tpl_id = tpls["templates"][0]["id"]
+                code, updated_tpl = _http_json(
+                    f"{base}/api/workouts/templates/{tpl_id}",
+                    method="PUT",
+                    payload={
+                        "name": "Push Day Updated",
+                        "day_hint": "Mon",
+                        "focus": "Pressing",
+                        "est_minutes": 48,
+                        "exercises": [
+                            {"exercise_id": first_ex["exercise_id"], "target_sets": 4, "rep_min": 6, "rep_max": 8, "rest_sec": 150}
+                        ],
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(updated_tpl["template"]["name"], "Push Day Updated")
+                self.assertEqual(updated_tpl["template"]["exercises"][0]["target_sets"], 4)
+
+                # POST + PUT /api/workouts/sessions/<id> & volume calculation
+                code, sess_create = _http_json(
+                    f"{base}/api/workouts/sessions",
+                    method="POST",
+                    payload={
+                        "name": "Leg Session Test",
+                        "duration_min": 40,
+                        "notes": "Initial note",
+                        "exercises": [
+                            {
+                                "exercise_id": ex_id,
+                                "sets": [{"set_type": "working", "weight_kg": 10, "reps": 10, "rpe": 8.0, "done": True}],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(code, 201)
+                sid = sess_create["id"]
+
+                code, sess_upd = _http_json(
+                    f"{base}/api/workouts/sessions/{sid}",
+                    method="PUT",
+                    payload={
+                        "notes": "Edited note",
+                        "exercises": [
+                            {
+                                "exercise_id": ex_id,
+                                "sets": [{"set_type": "working", "weight_kg": 12.5, "reps": 10, "rpe": 8.5, "done": True}],
+                            }
+                        ],
+                    },
+                )
+                self.assertEqual(code, 200)
+                self.assertEqual(sess_upd["session"]["notes"], "Edited note")
+                # per_dumbbell (x2) * is_unilateral (x2) = x4 -> 12.5 * 10 * 4 = 500.0 kg
+                self.assertEqual(sess_upd["session"]["total_volume_kg"], 500.0)
+
+                # Verify session exercise order preserves logged order (not sorted by exercise_id)
+                ex_all = _http_json(f"{base}/api/exercises")[1]["exercises"]
+                ex_high = max(e["id"] for e in ex_all)
+                ex_low = min(e["id"] for e in ex_all)
+                self.assertGreater(ex_high, ex_low)
+                code, ord_sess = _http_json(
+                    f"{base}/api/workouts/sessions",
+                    method="POST",
+                    payload={
+                        "name": "Order Preservation Test",
+                        "duration_min": 25,
+                        "exercises": [
+                            {"exercise_id": ex_high, "sets": [{"set_type": "working", "weight_kg": 20, "reps": 10, "done": True}]},
+                            {"exercise_id": ex_low, "sets": [{"set_type": "working", "weight_kg": 30, "reps": 10, "done": True}]},
+                        ],
+                    },
+                )
+                self.assertEqual(code, 201)
+                _, all_sess = _http_json(f"{base}/api/workouts/sessions")
+                logged = next(s for s in all_sess["sessions"] if s["id"] == ord_sess["id"])
+                self.assertEqual([e["exercise_id"] for e in logged["exercises"]], [ex_high, ex_low])
+
+                # Verify user-created custom template rotates into next_template (not skipped by templates[:3])
+                code, custom_tpl = _http_json(
+                    f"{base}/api/workouts/templates",
+                    method="POST",
+                    payload={
+                        "name": "Custom Upper Power",
+                        "day_hint": "Wed",
+                        "focus": "Strength",
+                        "est_minutes": 40,
+                        "exercises": [{"exercise_id": ex_low, "target_sets": 3, "rep_min": 6, "rep_max": 8, "rest_sec": 120}],
+                    },
+                )
+                self.assertEqual(code, 201)
+                # Ensure all earlier non-posture demo templates have recent session dates so custom_tpl is least-recently-used
+                for tpl in tpls["templates"]:
+                    if "posture" not in tpl["name"].lower():
+                        _http_json(
+                            f"{base}/api/workouts/sessions",
+                            method="POST",
+                            payload={
+                                "template_id": tpl["id"],
+                                "name": tpl["name"],
+                                "session_date": "2026-12-30",
+                                "exercises": [{"exercise_id": ex_low, "sets": [{"weight_kg": 40, "reps": 8, "done": True}]}],
+                            },
+                        )
+                _, dash_rot = _http_json(f"{base}/api/dashboard")
+                self.assertEqual(dash_rot["next_template"]["id"], custom_tpl["template"]["id"])
+
+                # DELETE /api/exercises/<id>
+                code, del_res = _http_json(f"{base}/api/exercises/{ex_id}", method="DELETE")
+                self.assertEqual(code, 200)
+                self.assertTrue(del_res["deleted"])
+
+                # Clearing protein_g to null via PUT /api/recipes/<id>
+                code, recs = _http_json(f"{base}/api/recipes")
+                rid = recs["recipes"][0]["id"]
+                code, rec_upd = _http_json(
+                    f"{base}/api/recipes/{rid}",
+                    method="PUT",
+                    payload={"protein_g": None},
+                )
+                self.assertEqual(code, 200)
+                self.assertIsNone(rec_upd["recipe"]["protein_g"])
+
+                # Week-scoped grocery checks: checking item in week A does NOT check it in week B
+                wk_a = "2027-02-01"
+                wk_b = "2027-02-08"
+                _http_json(f"{base}/api/plan", method="POST", payload={"plan_date": wk_a, "recipe_id": rid, "servings": 2})
+                _http_json(f"{base}/api/plan", method="POST", payload={"plan_date": wk_b, "recipe_id": rid, "servings": 2})
+                code, g_a = _http_json(f"{base}/api/grocery?week_start={wk_a}")
+                first_auto = next(i for b in g_a["aisles"] for i in b["items"] if i["key"].startswith("auto:"))
+                _http_json(
+                    f"{base}/api/grocery/check",
+                    method="POST",
+                    payload={"key": first_auto["key"], "checked": True, "week_start": wk_a},
+                )
+                _, g_a2 = _http_json(f"{base}/api/grocery?week_start={wk_a}")
+                _, g_b2 = _http_json(f"{base}/api/grocery?week_start={wk_b}")
+                item_a = next(i for b in g_a2["aisles"] for i in b["items"] if i["key"] == first_auto["key"])
+                item_b = next(i for b in g_b2["aisles"] for i in b["items"] if i["key"] == first_auto["key"])
+                self.assertTrue(item_a["checked"])
+                self.assertFalse(item_b["checked"])
+
+                # Leftovers toggle via PUT /api/plan/<id> removes recipe ingredients from grocery list
+                _, plan_a = _http_json(f"{base}/api/plan?week_start={wk_a}")
+                plan_id = plan_a["entries"][0]["id"]
+                code, lo_res = _http_json(f"{base}/api/plan/{plan_id}", method="PUT", payload={"is_leftover": True})
+                self.assertEqual(code, 200)
+                self.assertTrue(lo_res["is_leftover"])
+                _, g_a_lo = _http_json(f"{base}/api/grocery?week_start={wk_a}")
+                auto_after_lo = [i for b in g_a_lo["aisles"] for i in b["items"] if i["key"].startswith("auto:")]
+                self.assertEqual(auto_after_lo, [])
+
+                # Static assets & JS served
+                html = urllib.request.urlopen(f"{base}/").read().decode()
+                self.assertIn("diagrams.js", html)
+                js_diag = urllib.request.urlopen(f"{base}/diagrams.js").read().decode()
+                self.assertIn("renderMuscleMapSVG", js_diag)
+                self.assertIn("renderRealDemoHTML", js_diag)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
+
+if __name__ == "__main__":
+    unittest.main()
