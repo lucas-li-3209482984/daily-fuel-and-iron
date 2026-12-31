@@ -2033,6 +2033,7 @@ def serialize_exercise(row: sqlite3.Row) -> dict[str, Any]:
         "is_unilateral": bool(d.get("is_unilateral")),
         "rom_landmarks": rom,
         "custom_media": d.get("custom_media") or "",
+        "is_customized": bool(d.get("is_customized")),
     }
 
 

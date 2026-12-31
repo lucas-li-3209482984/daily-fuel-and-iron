@@ -1039,6 +1039,170 @@ class TestLogicAndDB(unittest.TestCase):
                 srv.server_close()
                 t.join(timeout=2)
 
+    def test_v6_import_roundtrip_merge_replace_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "v6_import.db"
+            init_db(db, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+
+                # 1. Customize an exercise, add a recipe, manual grocery item & grocery_check
+                _, exs = _http_json(f"{base}/api/exercises")
+                ex0 = exs["exercises"][0]
+                code, _ = _http_json(
+                    f"{base}/api/exercises/{ex0['id']}",
+                    method="PUT",
+                    payload={"tempo": "3-2-1-0", "notes": "v6 custom cue"},
+                )
+                self.assertEqual(code, 200)
+
+                code, rec_res = _http_json(
+                    f"{base}/api/recipes",
+                    method="POST",
+                    payload={
+                        "title": "V6 Roundtrip Chili",
+                        "effort": "normal",
+                        "prep_min": 10,
+                        "cook_min": 25,
+                        "servings": 4,
+                        "protein_g": 42,
+                        "ingredients": [{"name": "black beans", "qty": 2, "unit": "can", "aisle": "Pantry & Dry Goods"}],
+                        "steps": ["Simmer everything together."],
+                    },
+                )
+                self.assertEqual(code, 201)
+
+                _, added_gm = _http_json(f"{base}/api/grocery/manual", method="POST", payload={"name": "Tahini Jar"})
+                mid = added_gm["item"]["id"]
+                code, _ = _http_json(
+                    f"{base}/api/grocery/check",
+                    method="POST",
+                    payload={"key": f"manual:{mid}", "checked": True, "week_start": "2026-12-28"},
+                )
+                self.assertEqual(code, 200)
+
+                # Export full snapshot
+                code, exported = _http_json(f"{base}/api/export")
+                self.assertEqual(code, 200)
+                self.assertEqual(exported["app"], "daily-fuel-and-iron")
+                self.assertTrue(len(exported["grocery_checks"]) >= 1)
+                ex0_exp = next(e for e in exported["exercises"] if e["id"] == ex0["id"])
+                self.assertTrue(ex0_exp["is_customized"])
+
+                # 2. Invalid payloads return HTTP 400
+                for bad in (
+                    {},
+                    {"app": "other-app"},
+                    {"app": "daily-fuel-and-iron", "mode": "wipe"},
+                    {"app": "daily-fuel-and-iron", "recipes": "not-a-list"},
+                    {"app": "daily-fuel-and-iron", "recipes": [{"title": ""}]},
+                    {"app": "daily-fuel-and-iron", "exercises": [{"name": "No Group"}]},
+                ):
+                    code, err = _http_json(f"{base}/api/import", method="POST", payload=bad)
+                    self.assertEqual(code, 400, f"Expected 400 for payload={bad}, got {code}: {err}")
+
+                # 3. Raw malformed JSON returns HTTP 400
+                req = urllib.request.Request(
+                    f"{base}/api/import",
+                    data=b"{not-valid-json",
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req)
+                self.assertEqual(ctx.exception.code, 400)
+
+                # 4. Safe MERGE mode skips duplicates & preserves is_customized=1 + does not double sets
+                before_recipes = len(exported["recipes"])
+                before_exercises = len(exported["exercises"])
+                before_sets = len(exported["workout_sets"])
+
+                merge_payload = {
+                    **exported,
+                    "mode": "merge",
+                    "recipes": [
+                        *exported["recipes"],
+                        {
+                            "title": "Brand New Merge Taco Bowl",
+                            "effort": "lazy",
+                            "prep_min": 5,
+                            "cook_min": 10,
+                            "servings": 2,
+                            "ingredients": [],
+                            "steps": ["Assemble and serve."],
+                        },
+                    ],
+                }
+                code, mres = _http_json(f"{base}/api/import", method="POST", payload=merge_payload)
+                self.assertEqual(code, 200)
+                self.assertEqual(mres["mode"], "merge")
+                self.assertEqual(mres["imported"]["recipes"], 1)
+                self.assertEqual(mres["skipped"]["recipes"], before_recipes)
+                self.assertEqual(mres["imported"]["exercises"], 0)
+                self.assertEqual(mres["skipped"]["exercises"], before_exercises)
+                self.assertEqual(mres["imported"]["workout_sets"], 0)
+
+                _, after_merge = _http_json(f"{base}/api/export")
+                self.assertEqual(len(after_merge["recipes"]), before_recipes + 1)
+                self.assertEqual(len(after_merge["exercises"]), before_exercises)
+                self.assertEqual(len(after_merge["workout_sets"]), before_sets)
+                ex0_m = next(e for e in after_merge["exercises"] if e["id"] == ex0["id"])
+                self.assertTrue(ex0_m["is_customized"])
+                self.assertEqual(ex0_m["tempo"], "3-2-1-0")
+
+                # 5. Atomic rollback check: failing REPLACE leaves existing data intact
+                broken_replace = {
+                    **exported,
+                    "mode": "replace",
+                    "workout_sets": [
+                        {
+                            "session_id": 999999,
+                            "exercise_id": ex0["id"],
+                            "set_order": 1,
+                            "set_type": "working",
+                            "weight_kg": 100,
+                            "reps": 5,
+                            "done": 1,
+                        }
+                    ],
+                }
+                code, _ = _http_json(f"{base}/api/import", method="POST", payload=broken_replace)
+                self.assertIn(code, (400, 409))
+                _, after_failed = _http_json(f"{base}/api/export")
+                self.assertEqual(len(after_failed["recipes"]), before_recipes + 1)
+                self.assertEqual(len(after_failed["workout_sets"]), before_sets)
+
+                # 6. Full REPLACE mode restores exact export round-trip incl. grocery_checks & is_customized
+                code, rres = _http_json(f"{base}/api/import", method="POST", payload={**exported, "mode": "replace"})
+                self.assertEqual(code, 200)
+                self.assertEqual(rres["mode"], "replace")
+                self.assertEqual(rres["imported"]["recipes"], before_recipes)
+                self.assertEqual(rres["imported"]["grocery_checks"], len(exported["grocery_checks"]))
+
+                # Simulate server restart to verify is_customized survives _upgrade_existing_exercises()
+                init_db(db, seed_demo=True)
+                _, restored = _http_json(f"{base}/api/export")
+                titles = {r["title"] for r in restored["recipes"]}
+                self.assertIn("V6 Roundtrip Chili", titles)
+                self.assertNotIn("Brand New Merge Taco Bowl", titles)
+                self.assertEqual(
+                    {gc["item_key"] for gc in restored["grocery_checks"]},
+                    {gc["item_key"] for gc in exported["grocery_checks"]},
+                )
+                self.assertEqual(len(restored["workout_sets"]), before_sets)
+                ex0_restored = next(e for e in restored["exercises"] if e["id"] == ex0["id"])
+                self.assertTrue(ex0_restored["is_customized"])
+                self.assertEqual(ex0_restored["tempo"], "3-2-1-0")
+                self.assertEqual(ex0_restored["notes"], "v6 custom cue")
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

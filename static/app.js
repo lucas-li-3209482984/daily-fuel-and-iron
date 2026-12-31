@@ -94,6 +94,44 @@
     };
   }
 
+  async function withButtonLock(btn, asyncFn) {
+    if (btn && btn.dataset.locked === "1") return;
+    if (btn) {
+      btn.dataset.locked = "1";
+      btn.disabled = true;
+      btn.classList.add("is-loading");
+    }
+    try {
+      return await asyncFn();
+    } finally {
+      if (btn) {
+        delete btn.dataset.locked;
+        btn.disabled = false;
+        btn.classList.remove("is-loading");
+      }
+    }
+  }
+
+  function estimateE1RMClient(weight, reps) {
+    const w = Number(weight || 0);
+    const r = Number(reps || 0);
+    if (w <= 0 || r <= 0) return 0;
+    if (r === 1) return Math.round(w * 10) / 10;
+    return Math.round(w * (1 + r / 30) * 10) / 10;
+  }
+
+  function stopCookTimer() {
+    if (state.cookTimerId !== null) {
+      clearInterval(state.cookTimerId);
+      state.cookTimerId = null;
+    }
+    state.cookEndTime = 0;
+  }
+
+  function isCookTimerRunning() {
+    return state.cookTimerId !== null && state.cookEndTime > Date.now();
+  }
+
   async function api(url, opts = {}) {
     const res = await fetch(url, {
       headers: { "Content-Type": "application/json" },
@@ -120,9 +158,10 @@
     return parts.join(" · ");
   }
 
-  function formatMacrosPill(obj) {
+  function formatMacrosPill(obj, label = "") {
     const txt = formatMacrosText(obj);
-    return txt ? `<span class="macro-pill">${esc(txt)}</span>` : "";
+    if (!txt) return "";
+    return `<span class="macro-pill">${label ? `${esc(label)}: ` : ""}${esc(txt)}</span>`;
   }
 
   function openPerishableCheckModal({ planId, recipe, onDone }) {
@@ -348,7 +387,7 @@
 
   function openModal(title, bodyHtml, footerHtml = "", wide = false) {
     window.Diagrams.stopDemoAnimators();
-    clearInterval(state.cookTimerId);
+    stopCookTimer();
     clearInterval(state.postureTimerId);
     document.getElementById("appModalTitle").textContent = title;
     const bodyEl = document.getElementById("appModalBody");
@@ -360,12 +399,18 @@
     window.Diagrams.wireDemoAnimators(bodyEl);
   }
 
-  function closeModal() {
+  function closeModal(force = false) {
+    if (!force && isCookTimerRunning()) {
+      if (!confirm("A kitchen timer is still running. Close Cook Mode and stop the timer?")) {
+        return false;
+      }
+    }
     window.Diagrams.stopDemoAnimators();
-    clearInterval(state.cookTimerId);
+    stopCookTimer();
     clearInterval(state.postureTimerId);
     releaseWakeLock();
     document.getElementById("appModal").classList.add("hidden");
+    return true;
   }
 
   function applyTheme(theme) {
@@ -549,20 +594,22 @@
           state.weekStart = shiftWeek(state.weekStart, 7);
           renderActiveView();
         };
-        document.getElementById("autofillBtn").onclick = runSafe(async () => {
-          if (state.currentPlanEntries.length > 0) {
-            if (!confirm(`You already have ${state.currentPlanEntries.length} meal(s) planned this week. Replace them with an auto-filled plan?`)) {
-              return;
+        document.getElementById("autofillBtn").onclick = runSafe((e) =>
+          withButtonLock(e.currentTarget, async () => {
+            if (state.currentPlanEntries.length > 0) {
+              if (!confirm(`You already have ${state.currentPlanEntries.length} meal(s) planned this week. Replace them with an auto-filled plan?`)) {
+                return;
+              }
             }
-          }
-          await api("/api/plan/autofill", {
-            method: "POST",
-            body: JSON.stringify({ week_start: state.weekStart, prefer_high_protein: true, easy_weekdays: true }),
-          });
-          toast("Week filled around your gym days");
-          await refreshCore();
-          await renderActiveView();
-        });
+            await api("/api/plan/autofill", {
+              method: "POST",
+              body: JSON.stringify({ week_start: state.weekStart, prefer_high_protein: true, easy_weekdays: true }),
+            });
+            toast("Week filled around your gym days");
+            await refreshCore();
+            await renderActiveView();
+          })
+        );
         renderPlanner(planRes);
       } else if (state.view === "grocery") {
         state.grocery = await api(`/api/grocery?week_start=${encodeURIComponent(state.weekStart)}`);
@@ -575,23 +622,27 @@
           <button class="ghost-btn" id="clearCheckedBtn">Clear Checked</button>
         `;
         document.getElementById("copyListBtn").onclick = copyGroceryText;
-        document.getElementById("restockCheckedBtn").onclick = runSafe(async () => {
-          const res = await api("/api/grocery/restock-checked", {
-            method: "POST",
-            body: JSON.stringify({ week_start: state.weekStart }),
-          });
-          toast(`Restocked ${res.restocked} item(s) to Pantry & cleared checked`);
-          await refreshCore();
-          await renderActiveView();
-        });
-        document.getElementById("clearCheckedBtn").onclick = runSafe(async () => {
-          await api("/api/grocery/clear-checked", {
-            method: "POST",
-            body: JSON.stringify({ week_start: state.weekStart }),
-          });
-          toast("Cleared checked items for this week");
-          await renderActiveView();
-        });
+        document.getElementById("restockCheckedBtn").onclick = runSafe((e) =>
+          withButtonLock(e.currentTarget, async () => {
+            const res = await api("/api/grocery/restock-checked", {
+              method: "POST",
+              body: JSON.stringify({ week_start: state.weekStart }),
+            });
+            toast(`Restocked ${res.restocked} item(s) to Pantry & cleared checked`);
+            await refreshCore();
+            await renderActiveView();
+          })
+        );
+        document.getElementById("clearCheckedBtn").onclick = runSafe((e) =>
+          withButtonLock(e.currentTarget, async () => {
+            await api("/api/grocery/clear-checked", {
+              method: "POST",
+              body: JSON.stringify({ week_start: state.weekStart }),
+            });
+            toast("Cleared checked items for this week");
+            await renderActiveView();
+          })
+        );
         renderGrocery();
       } else if (state.view === "gym") {
         const [tplRes, exRes] = await Promise.all([api("/api/workouts/templates"), api("/api/exercises")]);
@@ -678,7 +729,9 @@
           ${dinner ? `
             <h2 style="margin:10px 0 6px;font-size:20px;">${esc(dinner.title)}</h2>
             <p class="subtitle">${dinner.total_min} min${!state.settings.show_macros && dinner.protein_g ? ` · ~${dinner.protein_g}g protein` : ""}</p>
-            ${state.settings.show_macros ? `<div class="mt-8">${formatMacrosPill(dinner)}</div>` : ""}
+            ${state.settings.show_macros && d.day_macros && (d.day_macros.kcal > 0 || d.day_macros.protein_g > 0)
+              ? `<div class="mt-8">${formatMacrosPill(d.day_macros, "Day")}</div>`
+              : (state.settings.show_macros ? `<div class="mt-8">${formatMacrosPill(dinner)}</div>` : "")}
             <div class="btn-row mt-12">
               <button class="primary-btn" id="todayCookMode">Start Cook Mode</button>
               <button class="ghost-btn" id="todayViewRecipe">Recipe</button>
@@ -1130,7 +1183,7 @@
   async function openCookMode(recipeId, initialServings = null) {
     const rec = await getRecipeById(recipeId);
     if (!rec) return;
-    clearInterval(state.cookTimerId);
+    stopCookTimer();
 
     const baseServings = Math.max(1, Number(rec.servings || 2));
     let servings = Math.max(1, Number(initialServings || baseServings));
@@ -1232,14 +1285,14 @@
     });
     document.getElementById("cookTimerPlus").onclick = () => { state.cookEndTime += 60000; };
     document.getElementById("cookTimerStop").onclick = () => {
-      clearInterval(state.cookTimerId);
+      stopCookTimer();
       document.getElementById("cookTimerBar").classList.add("hidden");
     };
     document.getElementById("cookDoneBtn").onclick = runSafe(async () => {
       const td = state.dashboard?.today_dinner;
       if (td && td.recipe_id === rec.id && td.plan_id && !td.cooked) {
-        clearInterval(state.cookTimerId);
-        closeModal();
+        stopCookTimer();
+        closeModal(true);
         openPerishableCheckModal({
           planId: td.plan_id,
           recipe: rec,
@@ -1251,13 +1304,13 @@
         });
         return;
       }
-      closeModal();
+      closeModal(true);
       toast("Enjoy your meal!");
     });
   }
 
   function startCookTimer(seconds) {
-    clearInterval(state.cookTimerId);
+    stopCookTimer();
     state.cookEndTime = Date.now() + seconds * 1000;
     const bar = document.getElementById("cookTimerBar");
     const label = document.getElementById("cookTimerLabel");
@@ -1268,7 +1321,7 @@
       const s = String(rem % 60).padStart(2, "0");
       label.textContent = `Kitchen Timer: ${m}:${s}`;
       if (rem <= 0) {
-        clearInterval(state.cookTimerId);
+        stopCookTimer();
         bar.classList.add("hidden");
         playBeep();
         toast("Kitchen timer finished!");
@@ -1409,43 +1462,45 @@
     ings.forEach(addIngRow);
     document.getElementById("reAddIng").onclick = () => addIngRow();
     document.getElementById("reCancel").onclick = closeModal;
-    document.getElementById("reSave").onclick = runSafe(async () => {
-      const optInt = (id) => {
-        const raw = document.getElementById(id).value.trim();
-        return raw === "" ? null : Number(raw);
-      };
-      const payload = {
-        title: document.getElementById("reTitle").value.trim(),
-        description: document.getElementById("reDesc").value.trim(),
-        effort: document.getElementById("reEffort").value,
-        prep_min: Math.max(0, Number(document.getElementById("rePrep").value || 0)),
-        cook_min: Math.max(0, Number(document.getElementById("reCook").value || 0)),
-        servings: Math.max(1, Number(document.getElementById("reServings").value || 2)),
-        protein_g: optInt("reProt"),
-        kcal: optInt("reKcal"),
-        carbs_g: optInt("reCarbs"),
-        fat_g: optInt("reFat"),
-        tags: document.getElementById("reTags").value.split(",").map((x) => x.trim()).filter(Boolean),
-        steps: document.getElementById("reSteps").value.split("\n").map((x) => x.trim()).filter(Boolean),
-        notes: document.getElementById("reNotes").value.trim(),
-        ingredients: Array.from(wrap.querySelectorAll(".ing-editor-row")).map((row) => ({
-          name: row.querySelector(".ing-name").value.trim(),
-          qty: parseFraction(row.querySelector(".ing-qty").value),
-          unit: row.querySelector(".ing-unit").value.trim(),
-          aisle: row.querySelector(".ing-aisle").value,
-          optional: row.querySelector(".ing-opt").checked,
-        })).filter((x) => x.name),
-      };
-      if (!payload.title) return toast("Please enter a recipe title");
-      await api(isEdit ? `/api/recipes/${rec.id}` : "/api/recipes", {
-        method: isEdit ? "PUT" : "POST",
-        body: JSON.stringify(payload),
-      });
-      await refreshFridgeMatchesIfActive();
-      closeModal();
-      toast(isEdit ? "Recipe updated" : "Recipe saved");
-      await renderActiveView();
-    });
+    document.getElementById("reSave").onclick = runSafe((e) =>
+      withButtonLock(e.currentTarget, async () => {
+        const optInt = (id) => {
+          const raw = document.getElementById(id).value.trim();
+          return raw === "" ? null : Number(raw);
+        };
+        const payload = {
+          title: document.getElementById("reTitle").value.trim(),
+          description: document.getElementById("reDesc").value.trim(),
+          effort: document.getElementById("reEffort").value,
+          prep_min: Math.max(0, Number(document.getElementById("rePrep").value || 0)),
+          cook_min: Math.max(0, Number(document.getElementById("reCook").value || 0)),
+          servings: Math.max(1, Number(document.getElementById("reServings").value || 2)),
+          protein_g: optInt("reProt"),
+          kcal: optInt("reKcal"),
+          carbs_g: optInt("reCarbs"),
+          fat_g: optInt("reFat"),
+          tags: document.getElementById("reTags").value.split(",").map((x) => x.trim()).filter(Boolean),
+          steps: document.getElementById("reSteps").value.split("\n").map((x) => x.trim()).filter(Boolean),
+          notes: document.getElementById("reNotes").value.trim(),
+          ingredients: Array.from(wrap.querySelectorAll(".ing-editor-row")).map((row) => ({
+            name: row.querySelector(".ing-name").value.trim(),
+            qty: parseFraction(row.querySelector(".ing-qty").value),
+            unit: row.querySelector(".ing-unit").value.trim(),
+            aisle: row.querySelector(".ing-aisle").value,
+            optional: row.querySelector(".ing-opt").checked,
+          })).filter((x) => x.name),
+        };
+        if (!payload.title) return toast("Please enter a recipe title");
+        await api(isEdit ? `/api/recipes/${rec.id}` : "/api/recipes", {
+          method: isEdit ? "PUT" : "POST",
+          body: JSON.stringify(payload),
+        });
+        await refreshFridgeMatchesIfActive();
+        closeModal();
+        toast(isEdit ? "Recipe updated" : "Recipe saved");
+        await renderActiveView();
+      })
+    );
   }
 
   /* ================= WEEK PLANNER ================= */
@@ -1460,6 +1515,7 @@
     for (let i = 0; i < 7; i++) {
       const d = shiftWeek(planRes.week_start, i);
       const entry = byDate[d];
+      const dm = planRes.day_macros?.[d];
       const isToday = d === todayStr;
       const isGym = training.has(i);
       rowsHtml += `
@@ -1475,7 +1531,7 @@
               ${state.recipes.map((r) => `<option value="${r.id}" ${entry && entry.recipe_id === r.id ? "selected" : ""}>${esc(r.title)} (${r.total_min}m${r.protein_g ? `, ${r.protein_g}g P` : ""})</option>`).join("")}
             </select>
             <div class="row" style="gap:8px;margin-top:4px;flex-wrap:wrap;">
-              ${state.settings.show_macros && entry?.recipe ? formatMacrosPill(entry.recipe) : ""}
+              ${state.settings.show_macros && dm && (dm.kcal > 0 || dm.protein_g > 0) ? formatMacrosPill(dm) : ""}
               ${entry?.note ? `<span class="subtitle" style="margin:0;">${esc(entry.note)}</span>` : ""}
               ${entry?.is_leftover ? `<span class="badge amber">Leftovers · skipped from grocery list</span>` : ""}
             </div>
@@ -2229,44 +2285,46 @@
       });
     }
 
-    document.getElementById("exSave").onclick = runSafe(async () => {
-      const name = document.getElementById("exName").value.trim();
-      if (!name) return toast("Exercise name is required");
-      const splitLines = (id) => document.getElementById(id).value.split("\n").map((s) => s.trim()).filter(Boolean);
-      const payload = {
-        name,
-        muscle_group: document.getElementById("exGroup").value,
-        equipment: document.getElementById("exEquip").value,
-        metric_type: document.getElementById("exMetric").value,
-        load_mode: document.getElementById("exLoadMode").value,
-        tempo: document.getElementById("exTempo").value.trim() || "2-0-1-0",
-        target_rir: document.getElementById("exRir").value.trim() || "1–2 RIR",
-        increment_kg: Math.max(0, Number(document.getElementById("exInc").value || 0)),
-        is_bodyweight: document.getElementById("exBw").checked,
-        is_unilateral: document.getElementById("exUni").checked,
-        movement_pattern: document.getElementById("exPattern").value,
-        wger_primary: Array.from(primSet),
-        wger_secondary: Array.from(secSet),
-        stabilizers: document.getElementById("exStab").value.split(",").map((s) => s.trim()).filter(Boolean),
-        easy_swap: document.getElementById("exSwap").value.trim(),
-        rom_landmarks: {
-          stretch: document.getElementById("exRomStretch").value.trim(),
-          lockout: document.getElementById("exRomLockout").value.trim(),
-        },
-        posture_cues: splitLines("exCues"),
-        execution_steps: splitLines("exSteps"),
-        common_mistakes: splitLines("exMistakes"),
-        notes: document.getElementById("exNote").value.trim(),
-      };
-      await api(isEdit ? `/api/exercises/${ex.id}` : "/api/exercises", {
-        method: isEdit ? "PUT" : "POST",
-        body: JSON.stringify(payload),
-      });
-      await ensureExercisesLoaded(true);
-      closeModal();
-      toast(isEdit ? `Updated ${name}` : `Added ${name}`);
-      await renderActiveView();
-    });
+    document.getElementById("exSave").onclick = runSafe((e) =>
+      withButtonLock(e.currentTarget, async () => {
+        const name = document.getElementById("exName").value.trim();
+        if (!name) return toast("Exercise name is required");
+        const splitLines = (id) => document.getElementById(id).value.split("\n").map((s) => s.trim()).filter(Boolean);
+        const payload = {
+          name,
+          muscle_group: document.getElementById("exGroup").value,
+          equipment: document.getElementById("exEquip").value,
+          metric_type: document.getElementById("exMetric").value,
+          load_mode: document.getElementById("exLoadMode").value,
+          tempo: document.getElementById("exTempo").value.trim() || "2-0-1-0",
+          target_rir: document.getElementById("exRir").value.trim() || "1–2 RIR",
+          increment_kg: Math.max(0, Number(document.getElementById("exInc").value || 0)),
+          is_bodyweight: document.getElementById("exBw").checked,
+          is_unilateral: document.getElementById("exUni").checked,
+          movement_pattern: document.getElementById("exPattern").value,
+          wger_primary: Array.from(primSet),
+          wger_secondary: Array.from(secSet),
+          stabilizers: document.getElementById("exStab").value.split(",").map((s) => s.trim()).filter(Boolean),
+          easy_swap: document.getElementById("exSwap").value.trim(),
+          rom_landmarks: {
+            stretch: document.getElementById("exRomStretch").value.trim(),
+            lockout: document.getElementById("exRomLockout").value.trim(),
+          },
+          posture_cues: splitLines("exCues"),
+          execution_steps: splitLines("exSteps"),
+          common_mistakes: splitLines("exMistakes"),
+          notes: document.getElementById("exNote").value.trim(),
+        };
+        await api(isEdit ? `/api/exercises/${ex.id}` : "/api/exercises", {
+          method: isEdit ? "PUT" : "POST",
+          body: JSON.stringify(payload),
+        });
+        await ensureExercisesLoaded(true);
+        closeModal();
+        toast(isEdit ? `Updated ${name}` : `Added ${name}`);
+        await renderActiveView();
+      })
+    );
   }
 
   /* ================= CREATE / EDIT / CLONE ROUTINE MODAL ================= */
@@ -2384,24 +2442,26 @@
     };
 
     document.getElementById("tplCancel").onclick = closeModal;
-    document.getElementById("tplSave").onclick = runSafe(async () => {
-      const name = document.getElementById("tplName").value.trim();
-      if (!name || !items.length) return toast("Enter a routine name and add at least 1 exercise");
-      const payload = {
-        name,
-        day_hint: document.getElementById("tplDay").value.trim(),
-        est_minutes: Number(document.getElementById("tplMin").value || 45),
-        focus: document.getElementById("tplFocus").value.trim(),
-        exercises: items,
-      };
-      await api(isEdit ? `/api/workouts/templates/${existingTpl.id}` : "/api/workouts/templates", {
-        method: isEdit ? "PUT" : "POST",
-        body: JSON.stringify(payload),
-      });
-      closeModal();
-      toast(isEdit ? "Routine updated" : "Routine created");
-      await renderActiveView();
-    });
+    document.getElementById("tplSave").onclick = runSafe((e) =>
+      withButtonLock(e.currentTarget, async () => {
+        const name = document.getElementById("tplName").value.trim();
+        if (!name || !items.length) return toast("Enter a routine name and add at least 1 exercise");
+        const payload = {
+          name,
+          day_hint: document.getElementById("tplDay").value.trim(),
+          est_minutes: Number(document.getElementById("tplMin").value || 45),
+          focus: document.getElementById("tplFocus").value.trim(),
+          exercises: items,
+        };
+        await api(isEdit ? `/api/workouts/templates/${existingTpl.id}` : "/api/workouts/templates", {
+          method: isEdit ? "PUT" : "POST",
+          body: JSON.stringify(payload),
+        });
+        closeModal();
+        toast(isEdit ? "Routine updated" : "Routine created");
+        await renderActiveView();
+      })
+    );
   }
 
   /* ================= LIVE WORKOUT LOGGER ================= */
@@ -2490,6 +2550,23 @@
     return `Last (${ex.last_date || "prev"}): ${parts.join(", ")}`;
   }
 
+  function renderPlateBoxInner(ex) {
+    if (!ex.showPlates || ex.load_mode !== "barbell_20kg") return "";
+    const topWorkW = Math.max(0, ...ex.sets.filter((s) => s.set_type === "working").map((s) => Number(s.weight_kg || 0)));
+    const plateData = calculateBarbellPlatesClient(topWorkW, 20);
+    return `
+      <div class="plate-box">
+        <div><strong>${formatWeight(plateData.total)}</strong> = 20kg bar + <strong>${plateData.perSide} kg / side</strong></div>
+        <div class="plate-chips">
+          ${plateData.plates.length
+            ? plateData.plates.map((p) => `<span class="plate-chip ${p <= 2.5 ? "small" : ""}">${p}</span>`).join("")
+            : `<span class="subtitle">Empty 20kg barbell</span>`}
+          ${plateData.remainder > 0 ? `<span class="subtitle">(±${plateData.remainder}kg)</span>` : ""}
+        </div>
+      </div>
+    `;
+  }
+
   function renderLiveWorkoutBody() {
     const lw = state.liveWorkout;
     const body = document.getElementById("lwBody");
@@ -2512,13 +2589,8 @@
             ? "Reps (per side)"
             : "Reps";
 
-      const topWorkW = Math.max(0, ...ex.sets.filter((s) => s.set_type === "working").map((s) => Number(s.weight_kg || 0)));
-      const plateData = ex.showPlates && ex.load_mode === "barbell_20kg"
-        ? calculateBarbellPlatesClient(topWorkW, 20)
-        : null;
-
       return `
-        <div class="lw-ex-card">
+        <div class="lw-ex-card" data-ex-card="${ei}">
           <div class="row-between">
             <div>
               <div class="lw-ex-title">
@@ -2545,17 +2617,7 @@
           ${ex.suggestion?.summary ? `<div class="lw-suggestion">${esc(ex.suggestion.summary)}</div>` : ""}
           ${ex.notes ? `<div class="subtitle" style="margin:4px 0 8px;">Note: ${esc(ex.notes)}</div>` : ""}
 
-          ${plateData ? `
-            <div class="plate-box">
-              <div><strong>${formatWeight(plateData.total)}</strong> = 20kg bar + <strong>${plateData.perSide} kg / side</strong></div>
-              <div class="plate-chips">
-                ${plateData.plates.length
-                  ? plateData.plates.map((p) => `<span class="plate-chip ${p <= 2.5 ? "small" : ""}">${p}</span>`).join("")
-                  : `<span class="subtitle">Empty 20kg barbell</span>`}
-                ${plateData.remainder > 0 ? `<span class="subtitle">(±${plateData.remainder}kg)</span>` : ""}
-              </div>
-            </div>
-          ` : ""}
+          <div data-plate-slot="${ei}">${renderPlateBoxInner(ex)}</div>
 
           <div class="set-row set-row-head ${hideWeight ? "timed-only" : ""}">
             <span>#</span>
@@ -2575,7 +2637,13 @@
                 <option value="warmup" ${s.set_type === "warmup" ? "selected" : ""}>Warm</option>
                 <option value="amrap" ${s.set_type === "amrap" ? "selected" : ""}>AMRAP</option>
               </select>
-              ${hideWeight ? "" : `<input class="input" type="number" step="0.5" min="0" data-f="weight_kg" data-ei="${ei}" data-si="${si}" value="${s.weight_kg}" style="padding:6px 8px;" />`}
+              ${hideWeight ? "" : `
+                <div class="weight-stepper">
+                  <button type="button" class="weight-bump-btn" data-bump-w="${ei}:${si}:-2.5" title="Decrease by 2.5 kg" aria-label="Decrease weight by 2.5 kg">-2.5</button>
+                  <input class="input" type="number" step="0.5" min="0" data-f="weight_kg" data-ei="${ei}" data-si="${si}" value="${s.weight_kg}" />
+                  <button type="button" class="weight-bump-btn" data-bump-w="${ei}:${si}:2.5" title="Increase by 2.5 kg" aria-label="Increase weight by 2.5 kg">+2.5</button>
+                </div>
+              `}
               <input class="input" type="number" min="0" data-f="reps" data-ei="${ei}" data-si="${si}" value="${s.reps}" style="padding:6px 8px;" />
               <input class="input" type="number" step="0.5" min="5" max="10" placeholder="—" data-f="rpe" data-ei="${ei}" data-si="${si}" value="${s.rpe}" style="padding:6px 6px;" />
               <button type="button" class="set-done-btn ${s.done ? "done" : ""}" data-toggle-done="${ei}:${si}">${s.done ? "✓" : "·"}</button>
@@ -2590,17 +2658,78 @@
     body.querySelectorAll("[data-lw-guide]").forEach((btn) => {
       btn.onclick = runSafe(() => openExerciseGuide(Number(btn.dataset.lwGuide)));
     });
+    body.querySelectorAll("[data-bump-w]").forEach((btn) => {
+      btn.onclick = () => {
+        const [eiStr, siStr, deltaStr] = btn.dataset.bumpW.split(":");
+        const ei = Number(eiStr);
+        const si = Number(siStr);
+        const delta = Number(deltaStr);
+        const ex = lw.exercises[ei];
+        const setObj = ex.sets[si];
+        const nextW = Math.max(0, Math.round((Number(setObj.weight_kg || 0) + delta) * 100) / 100);
+        setObj.weight_kg = nextW;
+        setObj.touched = true;
+        saveWorkoutDraft();
+        const inp = body.querySelector(`input[data-f="weight_kg"][data-ei="${ei}"][data-si="${si}"]`);
+        if (inp) inp.value = nextW;
+        const slot = body.querySelector(`[data-plate-slot="${ei}"]`);
+        if (slot && ex.showPlates) {
+          slot.innerHTML = renderPlateBoxInner(ex);
+        }
+      };
+    });
     body.querySelectorAll("[data-f]").forEach((inp) => {
       inp.oninput = () => {
         const ei = Number(inp.dataset.ei);
         const si = Number(inp.dataset.si);
         const f = inp.dataset.f;
-        const setObj = lw.exercises[ei].sets[si];
+        const ex = lw.exercises[ei];
+        const setObj = ex.sets[si];
         setObj[f] = f === "set_type" || f === "rpe" ? inp.value : Number(inp.value || 0);
         setObj.touched = true;
         saveWorkoutDraft();
-        if (f === "weight_kg" && lw.exercises[ei].showPlates) {
+        if (f === "weight_kg" && ex.showPlates) {
+          const slot = body.querySelector(`[data-plate-slot="${ei}"]`);
+          if (slot) slot.innerHTML = renderPlateBoxInner(ex);
+        }
+      };
+      inp.onkeydown = (e) => {
+        if (e.key !== "Enter") return;
+        const ei = Number(inp.dataset.ei);
+        const si = Number(inp.dataset.si);
+        const f = inp.dataset.f;
+        if (f === "weight_kg") {
+          e.preventDefault();
+          const repsInp = body.querySelector(`input[data-f="reps"][data-ei="${ei}"][data-si="${si}"]`);
+          if (repsInp) {
+            repsInp.focus();
+            repsInp.select?.();
+          }
+        } else if (f === "reps") {
+          e.preventDefault();
+          const s = lw.exercises[ei].sets[si];
+          s.done = !s.done;
+          saveWorkoutDraft();
+          if (s.done && s.set_type === "working") {
+            startRestTimer(lw.exercises[ei].rest_sec || 90);
+          }
+          // Compute next row target (next set in same exercise, or first set in next exercise)
+          let nextEi = ei;
+          let nextSi = si + 1;
+          if (nextSi >= lw.exercises[ei].sets.length) {
+            nextEi = ei + 1;
+            nextSi = 0;
+          }
           renderLiveWorkoutBody();
+          if (nextEi < lw.exercises.length && lw.exercises[nextEi].sets.length > 0) {
+            const nextWeight = body.querySelector(`input[data-f="weight_kg"][data-ei="${nextEi}"][data-si="${nextSi}"]`);
+            const nextReps = body.querySelector(`input[data-f="reps"][data-ei="${nextEi}"][data-si="${nextSi}"]`);
+            const target = nextWeight || nextReps;
+            if (target) {
+              target.focus();
+              target.select?.();
+            }
+          }
         }
       };
     });
@@ -2836,10 +2965,76 @@
   }
 
   /* ================= PROGRESS & EDITABLE SESSION HISTORY ================= */
+  function computePersonalRecords(sessions) {
+    // Walk chronologically (oldest -> newest) to detect record-setting working sets per exercise
+    const ordered = [...(sessions || [])].sort(
+      (a, b) => a.session_date.localeCompare(b.session_date) || a.id - b.id
+    );
+    const bestByEx = new Map();
+    const prSetIds = new Set();
+    const prExercisesBySession = new Map();
+    const bestMetricByEx = new Map();
+
+    for (const s of ordered) {
+      for (const ex of s.exercises || []) {
+        const isTimed = ex.metric_type === "timed_sec" || ex.metric_type === "per_side_sec";
+        let topScore = 0;
+        let topSet = null;
+        for (const st of ex.sets || []) {
+          if (st.set_type !== "working" || !st.done) continue;
+          const w = Number(st.weight_kg || 0);
+          const r = Number(st.reps || 0);
+          const score = isTimed || (ex.is_bodyweight && w <= 0) ? r : estimateE1RMClient(w, r);
+          if (score > topScore) {
+            topScore = score;
+            topSet = st;
+          }
+        }
+        if (!topSet || topScore <= 0) continue;
+        const prev = bestByEx.get(ex.exercise_id);
+        if (prev === undefined) {
+          // Establish initial baseline without flagging every first-ever workout set as a PR
+          bestByEx.set(ex.exercise_id, topScore);
+          bestMetricByEx.set(ex.exercise_id, { score: topScore, isTimed: isTimed || (ex.is_bodyweight && Number(topSet.weight_kg || 0) <= 0) });
+        } else if (topScore > prev + 0.01) {
+          bestByEx.set(ex.exercise_id, topScore);
+          bestMetricByEx.set(ex.exercise_id, { score: topScore, isTimed: isTimed || (ex.is_bodyweight && Number(topSet.weight_kg || 0) <= 0) });
+          prSetIds.add(topSet.id);
+          if (!prExercisesBySession.has(s.id)) prExercisesBySession.set(s.id, new Set());
+          prExercisesBySession.get(s.id).add(ex.exercise_id);
+        }
+      }
+    }
+    return { prSetIds, prExercisesBySession, bestMetricByEx };
+  }
+
   async function renderProgress() {
     const container = document.getElementById("view-progress");
+    const hasProgress = state.progressList.length > 0;
+    const hasSessions = state.sessions.length > 0;
+    const prData = computePersonalRecords(state.sessions);
+
+    if (!hasSessions && !hasProgress) {
+      container.innerHTML = `
+        <div class="card empty-state" style="padding:36px 24px;">
+          <h3 style="margin:0 0 8px;">No workouts logged yet</h3>
+          <p class="subtitle" style="margin:0 0 16px;">Log your first session to unlock strength trend charts, automatic PR badges, and recovery checks.</p>
+          <button type="button" class="primary-btn iron" id="progStartFirstBtn">Start First Workout</button>
+        </div>
+      `;
+      document.getElementById("progStartFirstBtn").onclick = runSafe(async () => {
+        if (state.liveWorkout) resumeLiveWorkout();
+        else if (state.dashboard?.next_template) await startLiveWorkout(state.dashboard.next_template.id);
+        else await switchView("gym");
+      });
+      return;
+    }
+
+    if (hasProgress && !state.progressList.some((e) => e.id === state.selectedExerciseId)) {
+      state.selectedExerciseId = state.progressList[0].id;
+    }
     let chartData = null;
-    if (state.selectedExerciseId) {
+    if (hasProgress && state.selectedExerciseId) {
       chartData = await api(`/api/workouts/progress?exercise_id=${state.selectedExerciseId}`);
     }
 
@@ -2867,16 +3062,18 @@
             <h3 style="margin:0;font-size:16px;">Strength Trend (Estimated 1RM / Top Set)</h3>
             <p class="subtitle">Epley e1RM in kg (or reps/sec for bodyweight &amp; timed holds).</p>
           </div>
-          <select class="select" id="progExSelect" style="max-width:260px;">
-            ${state.progressList.map((e) => `<option value="${e.id}" ${e.id === state.selectedExerciseId ? "selected" : ""}>${esc(e.name)} (${e.sessions_count})</option>`).join("")}
-          </select>
+          ${hasProgress ? `
+            <select class="select" id="progExSelect" style="max-width:260px;">
+              ${state.progressList.map((e) => `<option value="${e.id}" ${e.id === state.selectedExerciseId ? "selected" : ""}>${esc(e.name)} (${e.sessions_count})</option>`).join("")}
+            </select>
+          ` : ""}
         </div>
         <div class="chart-wrap">${renderLineChart(chartData)}</div>
       </div>
 
       <h3 style="margin:0 0 10px;font-size:15px;">Recent Sessions (click any session to expand or edit)</h3>
       <div class="stack">
-        ${state.sessions.length ? state.sessions.map((s) => renderSessionCard(s)).join("") : `<div class="card empty-state">No workouts logged yet.</div>`}
+        ${state.sessions.length ? state.sessions.map((s) => renderSessionCard(s, prData)).join("") : `<div class="card empty-state">No workouts logged yet.</div>`}
       </div>
     `;
 
@@ -2947,15 +3144,18 @@
     });
   }
 
-  function renderSessionCard(s) {
+  function renderSessionCard(s, prData = null) {
     const isExpanded = state.expandedSessions.has(s.id);
     const isEditing = state.editingSessionId === s.id;
+    const sessPrEx = prData?.prExercisesBySession?.get(s.id);
+    const prSetIds = prData?.prSetIds || new Set();
     return `
       <div class="card" data-sess-card="${s.id}">
         <div class="row-between session-card-head" data-toggle-sess="${s.id}">
           <div>
             <strong>${esc(s.name)}</strong>
             ${s.is_demo ? `<span class="badge amber">Demo</span>` : ""}
+            ${sessPrEx?.size ? `<span class="badge pr" title="${sessPrEx.size} personal record${sessPrEx.size === 1 ? "" : "s"}">PR${sessPrEx.size > 1 ? ` ×${sessPrEx.size}` : ""}</span>` : ""}
             <div class="subtitle">${esc(s.session_date)} · ${s.duration_min}m · ${s.working_sets_count} working sets · ${Math.round(s.total_volume_kg)} kg volume</div>
           </div>
           <div class="btn-row">
@@ -2970,7 +3170,8 @@
             ${s.exercises.map((ex) => {
               const isTimed = ex.metric_type === "timed_sec" || ex.metric_type === "per_side_sec";
               const top = ex.sets.reduce((best, cur) => (cur.weight_kg > best.weight_kg || (cur.weight_kg === best.weight_kg && cur.reps > best.reps) ? cur : best), ex.sets[0]);
-              return `<span class="badge">${esc(ex.exercise_name)}: ${isTimed ? `${top.reps}s` : `${formatWeight(top.weight_kg)} × ${top.reps}`}</span>`;
+              const isPr = sessPrEx?.has(ex.exercise_id);
+              return `<span class="badge ${isPr ? "iron" : ""}">${esc(ex.exercise_name)}: ${isTimed ? `${top.reps}s` : `${formatWeight(top.weight_kg)} × ${top.reps}`}${isPr ? ` <span class="badge pr">PR</span>` : ""}</span>`;
             }).join("")}
           </div>
         ` : `
@@ -2984,9 +3185,11 @@
 
             ${s.exercises.map((ex, ei) => {
               const isTimed = ex.metric_type === "timed_sec" || ex.metric_type === "per_side_sec";
+              const isPrEx = sessPrEx?.has(ex.exercise_id);
               return `
                 <div style="margin-bottom:10px;">
                   <strong>${esc(ex.exercise_name)}</strong>
+                  ${isPrEx ? `<span class="badge pr">PR</span>` : ""}
                   ${ex.load_mode === "per_dumbbell" ? `<span class="badge">each DB</span>` : ""}
                   ${ex.is_unilateral ? `<span class="badge">per side</span>` : ""}
                   <table class="session-table">
@@ -3010,7 +3213,7 @@
                         </tr>
                       ` : `
                         <tr>
-                          <td>${si + 1}</td>
+                          <td>${si + 1}${prSetIds.has(st.id) ? ` <span class="badge pr">PR</span>` : ""}</td>
                           <td>${esc(st.set_type)}</td>
                           <td>${isTimed && st.weight_kg === 0 ? "BW" : formatWeight(st.weight_kg)}</td>
                           <td>${st.reps}${isTimed ? "s" : ""}</td>
@@ -3096,10 +3299,19 @@
           <div class="stack mt-12" style="border-top:1px solid var(--border);padding-top:12px;gap:8px;">
             <div class="btn-row">
               <a class="ghost-btn" href="/api/export" download="daily-fuel-backup.json" style="text-decoration:none;">Export JSON</a>
+              <div class="import-controls">
+                <select class="select import-mode-select" id="importModeSelect" aria-label="Import mode">
+                  <option value="merge">Merge (safe)</option>
+                  <option value="replace">Replace all</option>
+                </select>
+                <input type="file" id="importJsonInput" accept=".json,application/json" class="hidden" />
+                <button class="ghost-btn" id="importJsonBtn" type="button">Import JSON</button>
+              </div>
               <a class="ghost-btn" href="/api/export/workouts.csv" download="daily-fuel-workouts.csv" style="text-decoration:none;">Workouts CSV</a>
               <button class="ghost-btn" id="createDbSnapshotBtn" type="button">Save SQLite Snapshot</button>
               <button class="danger-btn" id="clearDemoBtn" type="button">Clear Demo Sessions</button>
             </div>
+            <div class="subtitle" id="importStatusInfo" style="margin:0;"></div>
             <div class="subtitle" id="dbBackupsInfo" style="margin:0;">Checking local snapshots…</div>
           </div>
         </div>
@@ -3171,14 +3383,69 @@
     refreshSnaps();
     const snapBtn = document.getElementById("createDbSnapshotBtn");
     if (snapBtn) {
-      snapBtn.onclick = runSafe(async () => {
-        snapBtn.disabled = true;
-        try {
+      snapBtn.onclick = runSafe((e) =>
+        withButtonLock(e.currentTarget, async () => {
           const res = await api("/api/backup", { method: "POST", body: "{}" });
           toast(`Snapshot saved: ${res.backup.filename} (${res.backup.size_kb} KB)`);
           await refreshSnaps();
+        })
+      );
+    }
+    const importBtn = document.getElementById("importJsonBtn");
+    const importInput = document.getElementById("importJsonInput");
+    const importModeSel = document.getElementById("importModeSelect");
+    const importStatusEl = document.getElementById("importStatusInfo");
+    if (importBtn && importInput) {
+      importBtn.onclick = () => importInput.click();
+      importInput.onchange = runSafe(async () => {
+        const file = importInput.files?.[0];
+        if (!file) return;
+        const mode = importModeSel?.value === "replace" ? "replace" : "merge";
+        if (mode === "replace") {
+          if (!confirm("Replace ALL existing recipes, pantry items, meal plans, exercises, and workouts with this backup file? This cannot be undone.")) {
+            importInput.value = "";
+            return;
+          }
+        }
+        try {
+          await withButtonLock(importBtn, async () => {
+            const rawText = await file.text();
+            let parsed;
+            try {
+              parsed = JSON.parse(rawText);
+            } catch {
+              throw new Error("Selected file is not valid JSON");
+            }
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              throw new Error("Backup JSON must be an object");
+            }
+            const res = await api("/api/import", {
+              method: "POST",
+              body: JSON.stringify({ ...parsed, mode }),
+            });
+            const imp = res.imported || {};
+            const sk = res.skipped || {};
+            const parts = [
+              `${imp.recipes || 0} recipes`,
+              `${imp.pantry_items || 0} pantry`,
+              `${imp.exercises || 0} exercises`,
+              `${imp.workout_sessions || 0} workouts`,
+              `${imp.workout_sets || 0} sets`,
+            ];
+            const skipTotal = Object.values(sk).reduce((a, b) => a + Number(b || 0), 0);
+            const summary = `Imported ${parts.join(", ")} (${mode} mode${skipTotal > 0 ? ` · ${skipTotal} duplicate(s) skipped` : ""}).`;
+            if (importStatusEl) importStatusEl.textContent = summary;
+            toast(summary);
+            await refreshCore();
+            await ensureExercisesLoaded(true);
+            state.selectedExerciseId = null;
+            const prevStatus = summary;
+            await renderActiveView();
+            const newStatusEl = document.getElementById("importStatusInfo");
+            if (newStatusEl) newStatusEl.textContent = prevStatus;
+          });
         } finally {
-          snapBtn.disabled = false;
+          importInput.value = "";
         }
       });
     }
@@ -3242,7 +3509,9 @@
       if (state.view === "today") renderToday();
       else if (state.view === "gym") renderGym();
     };
-    document.getElementById("lwSave").onclick = runSafe(saveLiveWorkout);
+    document.getElementById("lwSave").onclick = runSafe((e) =>
+      withButtonLock(e.currentTarget, saveLiveWorkout)
+    );
     document.getElementById("restMinus15").onclick = () => adjustRestTimer(-15);
     document.getElementById("restPlus30").onclick = () => adjustRestTimer(30);
     document.getElementById("restSkip").onclick = stopRestTimer;

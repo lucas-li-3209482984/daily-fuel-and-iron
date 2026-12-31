@@ -155,6 +155,761 @@ def _list_sqlite_backups(db_path: Path, prefix: str = "app") -> list[dict[str, A
     ]
 
 
+ALLOWED_SETTINGS_KEYS = {
+    "unit",
+    "theme",
+    "training_days",
+    "default_servings",
+    "hide_pantry_in_grocery",
+    "show_macros",
+    "water_date",
+    "water_glasses",
+    "posture_resets_today",
+}
+
+
+def _to_json_str(value: Any, fallback: Any) -> str:
+    if isinstance(value, str):
+        # Validate JSON string parses cleanly
+        json.loads(value)
+        return value
+    if value is None:
+        return json.dumps(fallback)
+    return json.dumps(value)
+
+
+def _setting_value_to_str(val: Any) -> str:
+    if isinstance(val, (list, dict)):
+        return json.dumps(val)
+    if val is True:
+        return "true"
+    if val is False:
+        return "false"
+    return str(val)
+
+
+def _remap_grocery_check_key(item_key: str, manual_id_map: dict[int, int]) -> str:
+    if ":manual:" in item_key:
+        prefix, raw_id = item_key.rsplit(":manual:", 1)
+        if raw_id.isdigit():
+            old_id = int(raw_id)
+            if old_id in manual_id_map:
+                return f"{prefix}:manual:{manual_id_map[old_id]}"
+    return item_key
+
+
+def _import_backup_data(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict) or payload.get("app") != "daily-fuel-and-iron":
+        raise ValueError("Invalid backup file: expected app='daily-fuel-and-iron'")
+
+    mode = str(payload.get("mode") or "merge").strip().lower()
+    if mode not in ("merge", "replace"):
+        raise ValueError("Invalid import mode: expected 'merge' or 'replace'")
+
+    collection_keys = (
+        "recipes",
+        "pantry_items",
+        "meal_plan",
+        "grocery_manual",
+        "grocery_checks",
+        "exercises",
+        "workout_templates",
+        "workout_sessions",
+        "workout_sets",
+    )
+    collections: dict[str, list[dict[str, Any]]] = {}
+    for key in collection_keys:
+        raw = payload.get(key)
+        if raw is None:
+            collections[key] = []
+            continue
+        if not isinstance(raw, list):
+            raise ValueError(f"Invalid backup field '{key}': expected a list")
+        if not all(isinstance(item, dict) for item in raw):
+            raise ValueError(f"Invalid backup field '{key}': every entry must be an object")
+        collections[key] = raw
+
+    settings_raw = payload.get("settings")
+    if settings_raw is not None and not isinstance(settings_raw, dict):
+        raise ValueError("Invalid backup field 'settings': expected an object")
+
+    # Pre-validate required fields before any mutating SQL (especially for replace mode)
+    for r in collections["recipes"]:
+        if not str(r.get("title", "")).strip():
+            raise ValueError("Recipe entry missing required 'title'")
+    for p in collections["pantry_items"]:
+        if not str(p.get("name", "")).strip():
+            raise ValueError("Pantry entry missing required 'name'")
+    for ex in collections["exercises"]:
+        if not str(ex.get("name", "")).strip():
+            raise ValueError("Exercise entry missing required 'name'")
+        if not str(ex.get("muscle_group", "")).strip():
+            raise ValueError(f"Exercise '{ex.get('name')}' missing required 'muscle_group'")
+    for mp in collections["meal_plan"]:
+        if not str(mp.get("plan_date", "")).strip():
+            raise ValueError("Meal plan entry missing required 'plan_date'")
+    for gm in collections["grocery_manual"]:
+        if not str(gm.get("name", "")).strip():
+            raise ValueError("Manual grocery entry missing required 'name'")
+    for gc in collections["grocery_checks"]:
+        if not str(gc.get("item_key", "")).strip():
+            raise ValueError("Grocery check entry missing required 'item_key'")
+    for tpl in collections["workout_templates"]:
+        if not str(tpl.get("name", "")).strip():
+            raise ValueError("Workout template entry missing required 'name'")
+    for ws in collections["workout_sessions"]:
+        if not str(ws.get("name", "")).strip() or not str(ws.get("session_date", "")).strip():
+            raise ValueError("Workout session entry missing required 'name' or 'session_date'")
+
+    imported = {k: 0 for k in collection_keys}
+    skipped = {k: 0 for k in collection_keys}
+
+    def _safe_int_id(val: Any) -> int | None:
+        if isinstance(val, bool) or val is None:
+            return None
+        try:
+            iv = int(val)
+            return iv if iv > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    recipe_id_map: dict[int, int] = {}
+    exercise_id_map: dict[int, int] = {}
+    manual_id_map: dict[int, int] = {}
+    template_id_map: dict[int, int] = {}
+    session_id_map: dict[int, int] = {}
+    new_session_old_ids: set[int] = set()
+    new_session_new_ids: set[int] = set()
+
+    if mode == "replace":
+        # Atomic wipe + restore inside caller's SQLite transaction (rolls back on any error)
+        conn.execute("DELETE FROM workout_sets")
+        conn.execute("DELETE FROM workout_sessions")
+        conn.execute("DELETE FROM workout_templates")
+        conn.execute("DELETE FROM grocery_checks")
+        conn.execute("DELETE FROM grocery_manual")
+        conn.execute("DELETE FROM meal_plan")
+        conn.execute("DELETE FROM pantry_items")
+        conn.execute("DELETE FROM recipes")
+        conn.execute("DELETE FROM exercises")
+        if settings_raw is not None:
+            conn.execute("DELETE FROM settings")
+            for k, v in settings_raw.items():
+                if k in ALLOWED_SETTINGS_KEYS:
+                    conn.execute(
+                        "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        (k, _setting_value_to_str(v)),
+                    )
+
+        for r in collections["recipes"]:
+            old_id = _safe_int_id(r.get("id"))
+            title = str(r["title"]).strip()
+            tags_json = _to_json_str(r.get("tags", r.get("tags_json")), [])
+            ings_json = _to_json_str(r.get("ingredients", r.get("ingredients_json")), [])
+            steps_json = _to_json_str(r.get("steps", r.get("steps_json")), [])
+            effort = str(r.get("effort") or "normal").strip() or "normal"
+            if old_id is not None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO recipes (id, title, description, effort, prep_min, cook_min, servings,
+                                         protein_g, kcal, carbs_g, fat_g, tags_json, ingredients_json,
+                                         steps_json, notes, is_demo)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        old_id, title, str(r.get("description") or "").strip(), effort,
+                        int(r.get("prep_min") or 0), int(r.get("cook_min") or 0), max(1, int(r.get("servings") or 2)),
+                        _parse_optional_macro(r.get("protein_g")),
+                        _parse_optional_macro(r.get("kcal")),
+                        _parse_optional_macro(r.get("carbs_g"), allow_zero=True),
+                        _parse_optional_macro(r.get("fat_g"), allow_zero=True),
+                        tags_json, ings_json, steps_json, str(r.get("notes") or "").strip(),
+                        int(bool(r.get("is_demo"))),
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO recipes (title, description, effort, prep_min, cook_min, servings,
+                                         protein_g, kcal, carbs_g, fat_g, tags_json, ingredients_json,
+                                         steps_json, notes, is_demo)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        title, str(r.get("description") or "").strip(), effort,
+                        int(r.get("prep_min") or 0), int(r.get("cook_min") or 0), max(1, int(r.get("servings") or 2)),
+                        _parse_optional_macro(r.get("protein_g")),
+                        _parse_optional_macro(r.get("kcal")),
+                        _parse_optional_macro(r.get("carbs_g"), allow_zero=True),
+                        _parse_optional_macro(r.get("fat_g"), allow_zero=True),
+                        tags_json, ings_json, steps_json, str(r.get("notes") or "").strip(),
+                        int(bool(r.get("is_demo"))),
+                    ),
+                )
+            if old_id is not None:
+                recipe_id_map[old_id] = cur.lastrowid
+            imported["recipes"] += 1
+
+        for p in collections["pantry_items"]:
+            old_id = _safe_int_id(p.get("id"))
+            name = str(p["name"]).strip()
+            norm = normalize_name(str(p.get("norm_name") or name))
+            aisle = str(p.get("aisle") or guess_aisle(name)).strip() or "Pantry & Dry Goods"
+            in_stock = int(bool(p.get("in_stock", 1)))
+            is_staple = int(bool(p.get("is_staple", 1)))
+            if old_id is not None:
+                conn.execute(
+                    """
+                    INSERT INTO pantry_items (id, name, norm_name, aisle, in_stock, is_staple)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (old_id, name, norm, aisle, in_stock, is_staple),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO pantry_items (name, norm_name, aisle, in_stock, is_staple)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (name, norm, aisle, in_stock, is_staple),
+                )
+            imported["pantry_items"] += 1
+
+        for ex in collections["exercises"]:
+            old_id = _safe_int_id(ex.get("id"))
+            name = str(ex["name"]).strip()
+            group = str(ex["muscle_group"]).strip()
+            prim_def, sec_def = default_muscles_for_group(group)
+            wp_def, ws_def = default_wger_for_group(group)
+            params = (
+                name,
+                group,
+                str(ex.get("equipment") or "Barbell").strip() or "Barbell",
+                int(bool(ex.get("is_bodyweight"))),
+                float(ex.get("increment_kg") if ex.get("increment_kg") is not None else 2.5),
+                str(ex.get("notes") or "").strip(),
+                str(ex.get("movement_pattern") or "general").strip() or "general",
+                _to_json_str(ex.get("primary_muscles", ex.get("primary_muscles_json")), prim_def),
+                _to_json_str(ex.get("secondary_muscles", ex.get("secondary_muscles_json")), sec_def),
+                _to_json_str(ex.get("posture_cues", ex.get("posture_cues_json")), []),
+                _to_json_str(ex.get("execution_steps", ex.get("execution_steps_json")), []),
+                _to_json_str(ex.get("common_mistakes", ex.get("common_mistakes_json")), []),
+                str(ex.get("easy_swap") or "").strip(),
+                str(ex.get("image_slug") or "").strip(),
+                str(ex.get("demo_slug") or "").strip(),
+                _to_json_str(ex.get("wger_primary", ex.get("wger_primary_json")), wp_def),
+                _to_json_str(ex.get("wger_secondary", ex.get("wger_secondary_json")), ws_def),
+                _to_json_str(ex.get("stabilizers", ex.get("stabilizers_json")), []),
+                str(ex.get("tempo") or "2-0-1-0").strip() or "2-0-1-0",
+                str(ex.get("target_rir") or "1–2 RIR").strip() or "1–2 RIR",
+                str(ex.get("metric_type") or "weight_reps").strip() or "weight_reps",
+                str(ex.get("load_mode") or "barbell_20kg").strip() or "barbell_20kg",
+                int(bool(ex.get("is_unilateral"))),
+                _to_json_str(ex.get("rom_landmarks", ex.get("rom_landmarks_json")), {}),
+                str(ex.get("custom_media") or "").strip(),
+                int(bool(ex.get("is_customized"))),
+            )
+            if old_id is not None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO exercises (
+                        id, name, muscle_group, equipment, is_bodyweight, increment_kg, notes,
+                        movement_pattern, primary_muscles_json, secondary_muscles_json,
+                        posture_cues_json, execution_steps_json, common_mistakes_json,
+                        easy_swap, image_slug, demo_slug, wger_primary_json, wger_secondary_json,
+                        stabilizers_json, tempo, target_rir, metric_type, load_mode,
+                        is_unilateral, rom_landmarks_json, custom_media, is_customized
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (old_id, *params),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO exercises (
+                        name, muscle_group, equipment, is_bodyweight, increment_kg, notes,
+                        movement_pattern, primary_muscles_json, secondary_muscles_json,
+                        posture_cues_json, execution_steps_json, common_mistakes_json,
+                        easy_swap, image_slug, demo_slug, wger_primary_json, wger_secondary_json,
+                        stabilizers_json, tempo, target_rir, metric_type, load_mode,
+                        is_unilateral, rom_landmarks_json, custom_media, is_customized
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
+            if old_id is not None:
+                exercise_id_map[old_id] = cur.lastrowid
+            imported["exercises"] += 1
+
+        for mp in collections["meal_plan"]:
+            old_rid = _safe_int_id(mp.get("recipe_id"))
+            mapped_rid = recipe_id_map.get(old_rid, old_rid) if old_rid is not None else None
+            if old_rid is not None and mapped_rid is None:
+                raise ValueError(f"Meal plan references unknown recipe_id {old_rid}")
+            slot = str(mp.get("slot") or "dinner").strip() or "dinner"
+            conn.execute(
+                """
+                INSERT INTO meal_plan (plan_date, slot, recipe_id, servings, note, cooked, is_leftover)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(mp["plan_date"]).strip(),
+                    slot,
+                    mapped_rid,
+                    max(1, int(mp.get("servings") or 2)),
+                    str(mp.get("note") or "").strip(),
+                    int(bool(mp.get("cooked"))),
+                    int(bool(mp.get("is_leftover"))),
+                ),
+            )
+            imported["meal_plan"] += 1
+
+        for gm in collections["grocery_manual"]:
+            old_id = _safe_int_id(gm.get("id"))
+            name = str(gm["name"]).strip()
+            aisle = str(gm.get("aisle") or guess_aisle(name)).strip() or "Other"
+            if old_id is not None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO grocery_manual (id, name, qty, unit, aisle, checked)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (old_id, name, float(gm.get("qty") or 0), str(gm.get("unit") or "").strip(), aisle, int(bool(gm.get("checked")))),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO grocery_manual (name, qty, unit, aisle, checked)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (name, float(gm.get("qty") or 0), str(gm.get("unit") or "").strip(), aisle, int(bool(gm.get("checked")))),
+                )
+            if old_id is not None:
+                manual_id_map[old_id] = cur.lastrowid
+            imported["grocery_manual"] += 1
+
+        for gc in collections["grocery_checks"]:
+            item_key = _remap_grocery_check_key(str(gc["item_key"]).strip(), manual_id_map)
+            week_start = str(gc.get("week_start") or "").strip()
+            checked_at = str(gc.get("checked_at") or datetime.now().isoformat(sep=" ", timespec="seconds")).strip()
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO grocery_checks (item_key, week_start, checked_at)
+                VALUES (?, ?, ?)
+                """,
+                (item_key, week_start, checked_at),
+            )
+            imported["grocery_checks"] += 1
+
+        for tpl in collections["workout_templates"]:
+            old_id = _safe_int_id(tpl.get("id"))
+            raw_ex = tpl.get("exercises", tpl.get("exercises_json", "[]"))
+            ex_list = json.loads(raw_ex) if isinstance(raw_ex, str) else (raw_ex or [])
+            remapped_ex = []
+            for item in ex_list:
+                if not isinstance(item, dict):
+                    continue
+                eid = _safe_int_id(item.get("exercise_id"))
+                mapped_eid = exercise_id_map.get(eid, eid) if eid is not None else None
+                if mapped_eid is not None:
+                    remapped_ex.append({**item, "exercise_id": mapped_eid})
+            ex_json = json.dumps(remapped_ex)
+            if old_id is not None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO workout_templates (id, name, day_hint, focus, est_minutes, exercises_json, is_demo)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        old_id, str(tpl["name"]).strip(), str(tpl.get("day_hint") or "").strip(),
+                        str(tpl.get("focus") or "").strip(), int(tpl.get("est_minutes") or 45),
+                        ex_json, int(bool(tpl.get("is_demo"))),
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO workout_templates (name, day_hint, focus, est_minutes, exercises_json, is_demo)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(tpl["name"]).strip(), str(tpl.get("day_hint") or "").strip(),
+                        str(tpl.get("focus") or "").strip(), int(tpl.get("est_minutes") or 45),
+                        ex_json, int(bool(tpl.get("is_demo"))),
+                    ),
+                )
+            if old_id is not None:
+                template_id_map[old_id] = cur.lastrowid
+            imported["workout_templates"] += 1
+
+        for ws in collections["workout_sessions"]:
+            old_id = _safe_int_id(ws.get("id"))
+            old_tid = _safe_int_id(ws.get("template_id"))
+            mapped_tid = template_id_map.get(old_tid) if old_tid is not None else None
+            if old_id is not None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO workout_sessions (id, template_id, name, session_date, duration_min, notes, is_demo)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        old_id, mapped_tid, str(ws["name"]).strip(), str(ws["session_date"]).strip(),
+                        int(ws.get("duration_min") or 0), str(ws.get("notes") or "").strip(),
+                        int(bool(ws.get("is_demo"))),
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    INSERT INTO workout_sessions (template_id, name, session_date, duration_min, notes, is_demo)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mapped_tid, str(ws["name"]).strip(), str(ws["session_date"]).strip(),
+                        int(ws.get("duration_min") or 0), str(ws.get("notes") or "").strip(),
+                        int(bool(ws.get("is_demo"))),
+                    ),
+                )
+            if old_id is not None:
+                session_id_map[old_id] = cur.lastrowid
+            imported["workout_sessions"] += 1
+
+        for st in collections["workout_sets"]:
+            old_sid = _safe_int_id(st.get("session_id"))
+            old_eid = _safe_int_id(st.get("exercise_id"))
+            sid = session_id_map.get(old_sid, old_sid) if old_sid is not None else None
+            eid = exercise_id_map.get(old_eid, old_eid) if old_eid is not None else None
+            if sid is None or eid is None:
+                raise ValueError("Workout set missing valid 'session_id' or 'exercise_id'")
+            rpe_raw = st.get("rpe")
+            rpe_val = float(rpe_raw) if rpe_raw not in (None, "") else None
+            conn.execute(
+                """
+                INSERT INTO workout_sets (session_id, exercise_id, set_order, set_type, weight_kg, reps, rpe, done)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sid, eid, int(st.get("set_order") or 1),
+                    str(st.get("set_type") or "working").strip() or "working",
+                    float(st.get("weight_kg") or 0), int(st.get("reps") or 0),
+                    rpe_val, int(bool(st.get("done", 1))),
+                ),
+            )
+            imported["workout_sets"] += 1
+
+    else:
+        # Safe MERGE mode: preserve existing items by normalized name and skip duplicates cleanly
+        if settings_raw:
+            for k, v in settings_raw.items():
+                if k in ALLOWED_SETTINGS_KEYS:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                        (k, _setting_value_to_str(v)),
+                    )
+
+        recipe_by_title = {
+            row["title"].strip().lower(): row["id"]
+            for row in conn.execute("SELECT id, title FROM recipes").fetchall()
+        }
+        for r in collections["recipes"]:
+            old_id = _safe_int_id(r.get("id"))
+            title = str(r["title"]).strip()
+            tkey = title.lower()
+            if tkey in recipe_by_title:
+                if old_id is not None:
+                    recipe_id_map[old_id] = recipe_by_title[tkey]
+                skipped["recipes"] += 1
+                continue
+            cur = conn.execute(
+                """
+                INSERT INTO recipes (title, description, effort, prep_min, cook_min, servings,
+                                     protein_g, kcal, carbs_g, fat_g, tags_json, ingredients_json,
+                                     steps_json, notes, is_demo)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    title, str(r.get("description") or "").strip(),
+                    str(r.get("effort") or "normal").strip() or "normal",
+                    int(r.get("prep_min") or 0), int(r.get("cook_min") or 0), max(1, int(r.get("servings") or 2)),
+                    _parse_optional_macro(r.get("protein_g")),
+                    _parse_optional_macro(r.get("kcal")),
+                    _parse_optional_macro(r.get("carbs_g"), allow_zero=True),
+                    _parse_optional_macro(r.get("fat_g"), allow_zero=True),
+                    _to_json_str(r.get("tags", r.get("tags_json")), []),
+                    _to_json_str(r.get("ingredients", r.get("ingredients_json")), []),
+                    _to_json_str(r.get("steps", r.get("steps_json")), []),
+                    str(r.get("notes") or "").strip(),
+                    int(bool(r.get("is_demo"))),
+                ),
+            )
+            new_id = cur.lastrowid
+            recipe_by_title[tkey] = new_id
+            if old_id is not None:
+                recipe_id_map[old_id] = new_id
+            imported["recipes"] += 1
+
+        pantry_by_norm = {
+            row["norm_name"]: row["id"]
+            for row in conn.execute("SELECT id, norm_name FROM pantry_items").fetchall()
+        }
+        pantry_by_name = {
+            row["name"].strip().lower(): row["id"]
+            for row in conn.execute("SELECT id, name FROM pantry_items").fetchall()
+        }
+        for p in collections["pantry_items"]:
+            name = str(p["name"]).strip()
+            norm = normalize_name(str(p.get("norm_name") or name))
+            if norm in pantry_by_norm or name.lower() in pantry_by_name:
+                skipped["pantry_items"] += 1
+                continue
+            aisle = str(p.get("aisle") or guess_aisle(name)).strip() or "Pantry & Dry Goods"
+            cur = conn.execute(
+                """
+                INSERT INTO pantry_items (name, norm_name, aisle, in_stock, is_staple)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (name, norm, aisle, int(bool(p.get("in_stock", 1))), int(bool(p.get("is_staple", 1)))),
+            )
+            pantry_by_norm[norm] = cur.lastrowid
+            pantry_by_name[name.lower()] = cur.lastrowid
+            imported["pantry_items"] += 1
+
+        ex_by_name = {
+            row["name"].strip().lower(): row["id"]
+            for row in conn.execute("SELECT id, name FROM exercises").fetchall()
+        }
+        for ex in collections["exercises"]:
+            old_id = _safe_int_id(ex.get("id"))
+            name = str(ex["name"]).strip()
+            ekey = name.lower()
+            if ekey in ex_by_name:
+                if old_id is not None:
+                    exercise_id_map[old_id] = ex_by_name[ekey]
+                # Never allow an existing customized exercise to lose is_customized = 1
+                if ex.get("is_customized"):
+                    conn.execute(
+                        "UPDATE exercises SET is_customized = 1 WHERE id = ?",
+                        (ex_by_name[ekey],),
+                    )
+                skipped["exercises"] += 1
+                continue
+            group = str(ex["muscle_group"]).strip()
+            prim_def, sec_def = default_muscles_for_group(group)
+            wp_def, ws_def = default_wger_for_group(group)
+            cur = conn.execute(
+                """
+                INSERT INTO exercises (
+                    name, muscle_group, equipment, is_bodyweight, increment_kg, notes,
+                    movement_pattern, primary_muscles_json, secondary_muscles_json,
+                    posture_cues_json, execution_steps_json, common_mistakes_json,
+                    easy_swap, image_slug, demo_slug, wger_primary_json, wger_secondary_json,
+                    stabilizers_json, tempo, target_rir, metric_type, load_mode,
+                    is_unilateral, rom_landmarks_json, custom_media, is_customized
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    name, group,
+                    str(ex.get("equipment") or "Barbell").strip() or "Barbell",
+                    int(bool(ex.get("is_bodyweight"))),
+                    float(ex.get("increment_kg") if ex.get("increment_kg") is not None else 2.5),
+                    str(ex.get("notes") or "").strip(),
+                    str(ex.get("movement_pattern") or "general").strip() or "general",
+                    _to_json_str(ex.get("primary_muscles", ex.get("primary_muscles_json")), prim_def),
+                    _to_json_str(ex.get("secondary_muscles", ex.get("secondary_muscles_json")), sec_def),
+                    _to_json_str(ex.get("posture_cues", ex.get("posture_cues_json")), []),
+                    _to_json_str(ex.get("execution_steps", ex.get("execution_steps_json")), []),
+                    _to_json_str(ex.get("common_mistakes", ex.get("common_mistakes_json")), []),
+                    str(ex.get("easy_swap") or "").strip(),
+                    str(ex.get("image_slug") or "").strip(),
+                    str(ex.get("demo_slug") or "").strip(),
+                    _to_json_str(ex.get("wger_primary", ex.get("wger_primary_json")), wp_def),
+                    _to_json_str(ex.get("wger_secondary", ex.get("wger_secondary_json")), ws_def),
+                    _to_json_str(ex.get("stabilizers", ex.get("stabilizers_json")), []),
+                    str(ex.get("tempo") or "2-0-1-0").strip() or "2-0-1-0",
+                    str(ex.get("target_rir") or "1–2 RIR").strip() or "1–2 RIR",
+                    str(ex.get("metric_type") or "weight_reps").strip() or "weight_reps",
+                    str(ex.get("load_mode") or "barbell_20kg").strip() or "barbell_20kg",
+                    int(bool(ex.get("is_unilateral"))),
+                    _to_json_str(ex.get("rom_landmarks", ex.get("rom_landmarks_json")), {}),
+                    str(ex.get("custom_media") or "").strip(),
+                    int(bool(ex.get("is_customized"))),
+                ),
+            )
+            new_id = cur.lastrowid
+            ex_by_name[ekey] = new_id
+            if old_id is not None:
+                exercise_id_map[old_id] = new_id
+            imported["exercises"] += 1
+
+        existing_plan = {
+            (row["plan_date"], row["slot"])
+            for row in conn.execute("SELECT plan_date, slot FROM meal_plan").fetchall()
+        }
+        for mp in collections["meal_plan"]:
+            plan_date = str(mp["plan_date"]).strip()
+            slot = str(mp.get("slot") or "dinner").strip() or "dinner"
+            if (plan_date, slot) in existing_plan:
+                skipped["meal_plan"] += 1
+                continue
+            old_rid = _safe_int_id(mp.get("recipe_id"))
+            mapped_rid = recipe_id_map.get(old_rid) if old_rid is not None else None
+            if old_rid is not None and mapped_rid is None:
+                skipped["meal_plan"] += 1
+                continue
+            conn.execute(
+                """
+                INSERT INTO meal_plan (plan_date, slot, recipe_id, servings, note, cooked, is_leftover)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    plan_date, slot, mapped_rid, max(1, int(mp.get("servings") or 2)),
+                    str(mp.get("note") or "").strip(), int(bool(mp.get("cooked"))),
+                    int(bool(mp.get("is_leftover"))),
+                ),
+            )
+            existing_plan.add((plan_date, slot))
+            imported["meal_plan"] += 1
+
+        manual_by_key = {
+            (row["name"].strip().lower(), (row["unit"] or "").strip().lower(), row["aisle"]): row["id"]
+            for row in conn.execute("SELECT id, name, unit, aisle FROM grocery_manual").fetchall()
+        }
+        for gm in collections["grocery_manual"]:
+            old_id = _safe_int_id(gm.get("id"))
+            name = str(gm["name"]).strip()
+            unit = str(gm.get("unit") or "").strip()
+            aisle = str(gm.get("aisle") or guess_aisle(name)).strip() or "Other"
+            mkey = (name.lower(), unit.lower(), aisle)
+            if mkey in manual_by_key:
+                if old_id is not None:
+                    manual_id_map[old_id] = manual_by_key[mkey]
+                skipped["grocery_manual"] += 1
+                continue
+            cur = conn.execute(
+                """
+                INSERT INTO grocery_manual (name, qty, unit, aisle, checked)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (name, float(gm.get("qty") or 0), unit, aisle, int(bool(gm.get("checked")))),
+            )
+            manual_by_key[mkey] = cur.lastrowid
+            if old_id is not None:
+                manual_id_map[old_id] = cur.lastrowid
+            imported["grocery_manual"] += 1
+
+        for gc in collections["grocery_checks"]:
+            item_key = _remap_grocery_check_key(str(gc["item_key"]).strip(), manual_id_map)
+            week_start = str(gc.get("week_start") or "").strip()
+            checked_at = str(gc.get("checked_at") or datetime.now().isoformat(sep=" ", timespec="seconds")).strip()
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO grocery_checks (item_key, week_start, checked_at) VALUES (?, ?, ?)",
+                (item_key, week_start, checked_at),
+            )
+            if cur.rowcount:
+                imported["grocery_checks"] += 1
+            else:
+                skipped["grocery_checks"] += 1
+
+        tpl_by_name = {
+            row["name"].strip().lower(): row["id"]
+            for row in conn.execute("SELECT id, name FROM workout_templates").fetchall()
+        }
+        for tpl in collections["workout_templates"]:
+            old_id = _safe_int_id(tpl.get("id"))
+            name = str(tpl["name"]).strip()
+            tkey = name.lower()
+            if tkey in tpl_by_name:
+                if old_id is not None:
+                    template_id_map[old_id] = tpl_by_name[tkey]
+                skipped["workout_templates"] += 1
+                continue
+            raw_ex = tpl.get("exercises", tpl.get("exercises_json", "[]"))
+            ex_list = json.loads(raw_ex) if isinstance(raw_ex, str) else (raw_ex or [])
+            remapped_ex = []
+            for item in ex_list:
+                if not isinstance(item, dict):
+                    continue
+                eid = _safe_int_id(item.get("exercise_id"))
+                mapped_eid = exercise_id_map.get(eid) if eid is not None else None
+                if mapped_eid is not None:
+                    remapped_ex.append({**item, "exercise_id": mapped_eid})
+            cur = conn.execute(
+                """
+                INSERT INTO workout_templates (name, day_hint, focus, est_minutes, exercises_json, is_demo)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    name, str(tpl.get("day_hint") or "").strip(), str(tpl.get("focus") or "").strip(),
+                    int(tpl.get("est_minutes") or 45), json.dumps(remapped_ex), int(bool(tpl.get("is_demo"))),
+                ),
+            )
+            tpl_by_name[tkey] = cur.lastrowid
+            if old_id is not None:
+                template_id_map[old_id] = cur.lastrowid
+            imported["workout_templates"] += 1
+
+        session_by_key = {
+            (row["session_date"], row["name"].strip().lower(), int(row["duration_min"] or 0)): row["id"]
+            for row in conn.execute("SELECT id, session_date, name, duration_min FROM workout_sessions").fetchall()
+        }
+        for ws in collections["workout_sessions"]:
+            old_id = _safe_int_id(ws.get("id"))
+            name = str(ws["name"]).strip()
+            sdate = str(ws["session_date"]).strip()
+            dur = int(ws.get("duration_min") or 0)
+            skey = (sdate, name.lower(), dur)
+            if skey in session_by_key:
+                if old_id is not None:
+                    session_id_map[old_id] = session_by_key[skey]
+                skipped["workout_sessions"] += 1
+                continue
+            old_tid = _safe_int_id(ws.get("template_id"))
+            mapped_tid = template_id_map.get(old_tid) if old_tid is not None else None
+            cur = conn.execute(
+                """
+                INSERT INTO workout_sessions (template_id, name, session_date, duration_min, notes, is_demo)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (mapped_tid, name, sdate, dur, str(ws.get("notes") or "").strip(), int(bool(ws.get("is_demo")))),
+            )
+            new_sid = cur.lastrowid
+            session_by_key[skey] = new_sid
+            new_session_new_ids.add(new_sid)
+            if old_id is not None:
+                session_id_map[old_id] = new_sid
+                new_session_old_ids.add(old_id)
+            imported["workout_sessions"] += 1
+
+        for st in collections["workout_sets"]:
+            old_sid = _safe_int_id(st.get("session_id"))
+            old_eid = _safe_int_id(st.get("exercise_id"))
+            if old_sid is None or old_sid not in new_session_old_ids:
+                skipped["workout_sets"] += 1
+                continue
+            sid = session_id_map.get(old_sid)
+            eid = exercise_id_map.get(old_eid) if old_eid is not None else None
+            if sid not in new_session_new_ids or eid is None:
+                skipped["workout_sets"] += 1
+                continue
+            rpe_raw = st.get("rpe")
+            rpe_val = float(rpe_raw) if rpe_raw not in (None, "") else None
+            conn.execute(
+                """
+                INSERT INTO workout_sets (session_id, exercise_id, set_order, set_type, weight_kg, reps, rpe, done)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sid, eid, int(st.get("set_order") or 1),
+                    str(st.get("set_type") or "working").strip() or "working",
+                    float(st.get("weight_kg") or 0), int(st.get("reps") or 0),
+                    rpe_val, int(bool(st.get("done", 1))),
+                ),
+            )
+            imported["workout_sets"] += 1
+
+    return {"ok": True, "mode": mode, "imported": imported, "skipped": skipped}
+
+
 def _parse_int_id(path: str) -> int:
     raw = path.rsplit("/", 1)[-1]
     try:
@@ -1483,6 +2238,11 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                     if path == "/api/backup":
                         info = _create_sqlite_backup(db_path, "app", keep=12)
                         self._send_json({"backup": info, "backups": _list_sqlite_backups(db_path, "app")}, 201)
+                        return
+
+                    if path == "/api/import":
+                        result = _import_backup_data(conn, body)
+                        self._send_json(result, 200)
                         return
 
                     if path == "/api/demo/clear":
