@@ -7,8 +7,10 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <button class="mobile-nav-btn" id="mobileNavBtn" type="button" aria-label="Toggle navigation menu" aria-expanded="false">☰</button>
+  <div class="sidebar-scrim hidden" id="sidebarScrim"></div>
   <div class="app-shell">
-    <aside class="sidebar">
+    <aside class="sidebar" id="sidebar">
       <div class="brand">
         <div class="brand-mark" aria-hidden="true">F&amp;I</div>
         <div>
@@ -17,7 +19,7 @@
         </div>
       </div>
 
-      <nav class="nav" id="mainNav">
+      <nav class="nav" id="mainNav" aria-label="Primary">
         <button class="nav-btn active" data-view="today">
           <span class="nav-dot dot-neutral"></span> Today
         </button>

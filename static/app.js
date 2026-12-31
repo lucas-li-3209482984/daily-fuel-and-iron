@@ -440,6 +440,15 @@
     }
   }
 
+  function closeMobileSidebar() {
+    const sb = document.getElementById("sidebar");
+    const scrim = document.getElementById("sidebarScrim");
+    const btn = document.getElementById("mobileNavBtn");
+    if (sb) sb.classList.remove("open");
+    if (scrim) scrim.classList.add("hidden");
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+
   async function switchView(view) {
     state.view = view;
     document.querySelectorAll(".nav-btn").forEach((b) => {
@@ -448,6 +457,7 @@
     document.querySelectorAll(".view").forEach((s) => {
       s.classList.toggle("active", s.id === `view-${view}`);
     });
+    closeMobileSidebar();
     await renderActiveView();
   }
 
@@ -3096,6 +3106,18 @@
     document.querySelectorAll(".nav-btn").forEach((btn) => {
       btn.onclick = () => switchView(btn.dataset.view);
     });
+    const mobBtn = document.getElementById("mobileNavBtn");
+    const scrim = document.getElementById("sidebarScrim");
+    const sb = document.getElementById("sidebar");
+    if (mobBtn && sb && scrim) {
+      mobBtn.onclick = () => {
+        const opening = !sb.classList.contains("open");
+        sb.classList.toggle("open", opening);
+        scrim.classList.toggle("hidden", !opening);
+        mobBtn.setAttribute("aria-expanded", String(opening));
+      };
+      scrim.onclick = closeMobileSidebar;
+    }
     document.getElementById("howToBtn").onclick = () => {
       localStorage.removeItem("dfi_hide_onboarding");
       switchView("today");
@@ -3131,6 +3153,7 @@
 
     document.addEventListener("keydown", (e) => {
       if (e.key !== "Escape") return;
+      closeMobileSidebar();
       const appM = document.getElementById("appModal");
       const lwM = document.getElementById("workoutModal");
       if (appM && !appM.classList.contains("hidden")) {
