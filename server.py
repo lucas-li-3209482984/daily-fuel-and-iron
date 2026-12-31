@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
+import csv
+import io
 import json
 import mimetypes
 import re
@@ -11,7 +13,7 @@ import secrets
 import sqlite3
 import sys
 import traceback
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -110,6 +112,47 @@ def _remove_custom_media_file(rel_path: str | None) -> None:
             candidate.unlink()
     except OSError:
         pass
+
+
+def _create_sqlite_backup(db_path: Path, prefix: str = "app", keep: int = 12) -> dict[str, Any]:
+    backup_dir = db_path.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest = backup_dir / f"{prefix}-{ts}.db"
+    src_conn = sqlite3.connect(str(db_path))
+    dst_conn = sqlite3.connect(str(dest))
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+    # Prune oldest snapshots beyond `keep`
+    snaps = sorted(backup_dir.glob(f"{prefix}-*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for old in snaps[keep:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return {
+        "filename": dest.name,
+        "size_kb": round(dest.stat().st_size / 1024, 1),
+        "created_at": datetime.fromtimestamp(dest.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+def _list_sqlite_backups(db_path: Path, prefix: str = "app") -> list[dict[str, Any]]:
+    backup_dir = db_path.parent / "backups"
+    if not backup_dir.is_dir():
+        return []
+    snaps = sorted(backup_dir.glob(f"{prefix}-*.db"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return [
+        {
+            "filename": p.name,
+            "size_kb": round(p.stat().st_size / 1024, 1),
+            "created_at": datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        for p in snaps
+    ]
 
 
 def _parse_int_id(path: str) -> int:
@@ -975,6 +1018,48 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                         self._send_json({"exercise": ex, "points": points})
                         return
 
+                    if path == "/api/backups":
+                        self._send_json({"backups": _list_sqlite_backups(db_path, "app")})
+                        return
+
+                    if path == "/api/export/workouts.csv":
+                        rows = conn.execute(
+                            """
+                            SELECT ws.session_date, ws.name AS workout_name,
+                                   e.name AS exercise_name, e.muscle_group,
+                                   wset.set_order, wset.set_type,
+                                   wset.weight_kg, wset.reps, wset.rpe, wset.done
+                            FROM workout_sets wset
+                            JOIN workout_sessions ws ON ws.id = wset.session_id
+                            JOIN exercises e ON e.id = wset.exercise_id
+                            ORDER BY ws.session_date DESC, ws.id DESC, wset.id ASC
+                            """
+                        ).fetchall()
+                        buf = io.StringIO()
+                        writer = csv.writer(buf)
+                        writer.writerow([
+                            "date", "workout", "exercise", "muscle_group",
+                            "set_order", "set_type", "weight_kg", "reps", "rpe", "done", "e1rm_kg",
+                        ])
+                        for r in rows:
+                            w = float(r["weight_kg"] or 0)
+                            reps = int(r["reps"] or 0)
+                            e1rm = round(estimate_e1rm(w, reps), 1) if (w > 0 and reps > 0 and r["set_type"] == "working") else ""
+                            writer.writerow([
+                                r["session_date"], r["workout_name"], r["exercise_name"], r["muscle_group"],
+                                r["set_order"], r["set_type"], w, reps, r["rpe"] if r["rpe"] is not None else "",
+                                int(bool(r["done"])), e1rm,
+                            ])
+                        data = buf.getvalue().encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/csv; charset=utf-8")
+                        self.send_header("Content-Disposition", 'attachment; filename="daily-fuel-workouts.csv"')
+                        self.send_header("Content-Length", str(len(data)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+
                     if path == "/api/export":
                         data = {
                             "app": "daily-fuel-and-iron",
@@ -1471,6 +1556,11 @@ def make_handler(db_path: Path = DEFAULT_DB_PATH):
                                 )
                                 saved_sets += 1
                         self._send_json({"id": sid, "saved_sets": saved_sets}, 201)
+                        return
+
+                    if path == "/api/backup":
+                        info = _create_sqlite_backup(db_path, "app", keep=12)
+                        self._send_json({"backup": info, "backups": _list_sqlite_backups(db_path, "app")}, 201)
                         return
 
                     if path == "/api/demo/clear":

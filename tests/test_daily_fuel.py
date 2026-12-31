@@ -922,6 +922,46 @@ class TestLogicAndDB(unittest.TestCase):
                 srv.server_close()
                 t.join(timeout=2)
 
+    def test_v4_backups_csv_export_and_pwa_assets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "v4_backup.db"
+            init_db(db, seed_demo=True)
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(db))
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                # Initially empty backups
+                code, listed = _http_json(f"{base}/api/backups")
+                self.assertEqual(code, 200)
+                self.assertEqual(listed["backups"], [])
+
+                # Create WAL-safe snapshot
+                code, created = _http_json(f"{base}/api/backup", method="POST", payload={})
+                self.assertEqual(code, 201)
+                self.assertTrue(created["backup"]["filename"].startswith("app-"))
+                self.assertGreater(created["backup"]["size_kb"], 0)
+                self.assertEqual(len(created["backups"]), 1)
+
+                # Export workouts CSV
+                csv_resp = urllib.request.urlopen(f"{base}/api/export/workouts.csv")
+                self.assertEqual(csv_resp.status, 200)
+                csv_text = csv_resp.read().decode("utf-8")
+                self.assertTrue(csv_text.startswith("date,workout,exercise,muscle_group,set_order,set_type,weight_kg,reps,rpe,done,e1rm_kg"))
+
+                # PWA manifest, icon, service worker served cleanly
+                manifest = json.loads(urllib.request.urlopen(f"{base}/manifest.json").read().decode("utf-8"))
+                self.assertEqual(manifest["short_name"], "Fuel & Iron")
+                sw = urllib.request.urlopen(f"{base}/sw.js").read().decode("utf-8")
+                self.assertIn("dfi-shell", sw)
+                icon = urllib.request.urlopen(f"{base}/icon.svg").read().decode("utf-8")
+                self.assertIn("<svg", icon)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                t.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

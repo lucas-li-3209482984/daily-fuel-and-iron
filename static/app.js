@@ -1529,12 +1529,15 @@
     const container = document.getElementById("view-grocery");
     container.innerHTML = `
       <div class="card mb-16">
-        <form id="manualAddForm" class="row" style="flex-wrap:wrap;">
-          <input class="input" id="mName" style="flex:2;min-width:180px;" placeholder="Quick add extra item (e.g. bananas, oat milk, dish soap)" />
-          <input class="input" id="mQty" style="width:78px;" placeholder="Qty" />
-          <input class="input" id="mUnit" style="width:86px;" placeholder="Unit" />
-          <button class="primary-btn" type="submit">+ Add</button>
-        </form>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:stretch;">
+          <form id="manualAddForm" class="row" style="flex:1;flex-wrap:wrap;min-width:260px;">
+            <input class="input" id="mName" style="flex:2;min-width:180px;" placeholder="Quick add extra item (e.g. bananas, oat milk, dish soap)" />
+            <input class="input" id="mQty" style="width:78px;" placeholder="Qty" />
+            <input class="input" id="mUnit" style="width:86px;" placeholder="Unit" />
+            <button class="primary-btn" type="submit">+ Add</button>
+          </form>
+          <button class="ghost-btn" id="copyGroceryTextBtn" type="button" title="Copy unchecked items grouped by aisle for your phone notes app">Copy List</button>
+        </div>
       </div>
 
       ${g.skipped_pantry.length ? `
@@ -1585,6 +1588,39 @@
     });
     const editBtn = document.getElementById("editPantryShortcut");
     if (editBtn) editBtn.onclick = () => switchView("settings");
+
+    const copyGroBtn = document.getElementById("copyGroceryTextBtn");
+    if (copyGroBtn) {
+      copyGroBtn.onclick = async () => {
+        const lines = [];
+        for (const bucket of g.aisles || []) {
+          const openItems = (bucket.items || []).filter((it) => !it.checked);
+          if (!openItems.length) continue;
+          lines.push(`## ${bucket.aisle}`);
+          for (const it of openItems) {
+            lines.push(`- [ ] ${it.name}${it.amount ? ` — ${it.amount}` : ""}`);
+          }
+          lines.push("");
+        }
+        if (!lines.length) {
+          toast("No unchecked grocery items to copy!");
+          return;
+        }
+        const txt = lines.join("\n").trim();
+        try {
+          await navigator.clipboard.writeText(txt);
+          toast("Grocery list copied for your phone / notes!");
+        } catch {
+          const ta = document.createElement("textarea");
+          ta.value = txt;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+          toast("Grocery list copied!");
+        }
+      };
+    }
 
     container.querySelectorAll('input[type="checkbox"][data-key]').forEach((cb) => {
       cb.onchange = runSafe(async () => {
@@ -3032,9 +3068,14 @@
             <input type="checkbox" id="showMacrosToggle" ${state.settings.show_macros ? "checked" : ""} />
             <span>Show optional macro estimates (kcal / P / C / F)</span>
           </label>
-          <div class="row-between mt-12" style="border-top:1px solid var(--border);padding-top:12px;">
-            <a class="ghost-btn" href="/api/export" download="daily-fuel-backup.json" style="text-decoration:none;">Export JSON Backup</a>
-            <button class="danger-btn" id="clearDemoBtn">Clear Demo Gym Sessions</button>
+          <div class="stack mt-12" style="border-top:1px solid var(--border);padding-top:12px;gap:8px;">
+            <div class="btn-row">
+              <a class="ghost-btn" href="/api/export" download="daily-fuel-backup.json" style="text-decoration:none;">Export JSON</a>
+              <a class="ghost-btn" href="/api/export/workouts.csv" download="daily-fuel-workouts.csv" style="text-decoration:none;">Workouts CSV</a>
+              <button class="ghost-btn" id="createDbSnapshotBtn" type="button">Save SQLite Snapshot</button>
+              <button class="danger-btn" id="clearDemoBtn" type="button">Clear Demo Sessions</button>
+            </div>
+            <div class="subtitle" id="dbBackupsInfo" style="margin:0;">Checking local snapshots…</div>
           </div>
         </div>
 
@@ -3086,6 +3127,35 @@
       toast("Demo sessions removed");
       await renderActiveView();
     });
+
+    const snapInfoEl = document.getElementById("dbBackupsInfo");
+    const refreshSnaps = async () => {
+      try {
+        const res = await api("/api/backups");
+        const list = res.backups || [];
+        if (snapInfoEl) {
+          snapInfoEl.textContent = list.length
+            ? `${list.length} local snapshot(s) in data/backups/ · Latest: ${list[0].filename} (${list[0].size_kb} KB)`
+            : "No local SQLite snapshots yet — click Save SQLite Snapshot anytime.";
+        }
+      } catch {
+        if (snapInfoEl) snapInfoEl.textContent = "";
+      }
+    };
+    refreshSnaps();
+    const snapBtn = document.getElementById("createDbSnapshotBtn");
+    if (snapBtn) {
+      snapBtn.onclick = runSafe(async () => {
+        snapBtn.disabled = true;
+        try {
+          const res = await api("/api/backup", { method: "POST", body: "{}" });
+          toast(`Snapshot saved: ${res.backup.filename} (${res.backup.size_kb} KB)`);
+          await refreshSnaps();
+        } finally {
+          snapBtn.disabled = false;
+        }
+      });
+    }
     document.getElementById("addPantryForm").onsubmit = runSafe(async (e) => {
       e.preventDefault();
       const name = document.getElementById("pName").value.trim();
@@ -3171,6 +3241,9 @@
   async function init() {
     state.liveWorkout = loadWorkoutDraft();
     wireGlobal();
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    }
     await renderActiveView();
   }
 
